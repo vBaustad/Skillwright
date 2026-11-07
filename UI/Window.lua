@@ -1142,10 +1142,11 @@ local function RouteRow(f, i, numberFirst)
         self.text:SetJustifyH("LEFT")
         self.text:SetPoint("RIGHT", self.right, "LEFT", -6, 0)
     end
+    -- Layout and nothing after it. Three lines from before Layout existed used to follow here and
+    -- re-anchor the name to the skill number - on a list row that is where the icon sits, so the
+    -- first Route tab after a /reload drew every name under its icon until the next redraw, which
+    -- takes the rows from the pool and calls Layout alone.
     r:Layout(numberFirst)
-    r.text:ClearAllPoints()
-    r.text:SetPoint("LEFT", r.range, "RIGHT", 4, 0)
-    r.text:SetPoint("RIGHT", r.right, "LEFT", -6, 0)
     return r
 end
 
