@@ -1,6 +1,6 @@
 # Skillwright for WoW: Forever
 
-## Unreleased
+## 1.1.1
 
 - **The Route tab no longer draws recipe names under their icons.** The first time a recipe list showed after logging in or a /reload, each name in it started underneath its icon, so the first letters were hidden until the page was drawn again. Now it is right the first time.
 
