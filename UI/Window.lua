@@ -390,6 +390,9 @@ AltMenu = function(owner)
                         or (SW.ItemName(o.mats[i]) or ("item " .. o.mats[i])))
                 end
                 local label = ("%s  |cff8a8a8a%s|r"):format(U.RecipeName(o.spell), table.concat(mats, " + "))
+                if o.reach and o.target and o.reach < o.target then
+                    label = label .. ("  |cffff8040only to %d|r"):format(o.reach)   -- it greys first
+                end
                 if (o.canMake or 0) > 0 then
                     label = label .. ("  |cff40bf40you can make %d|r"):format(o.canMake)
                     -- and what those are worth, so "might as well use them up" has a number on it
@@ -751,17 +754,51 @@ local function RefreshNow(f)
 
             -- where: what we have seen ourselves first, Classic knowledge last, nothing invented
             -- A recipe we have seen on sale beats everything: it names the shop and the town.
+            --
+            -- "THE RIGHT TRAINER" MEANS ONE WHO TEACHES IT. This said so whenever a trainer of the
+            -- profession was open, and the trainers of one profession do not share a list: standing at
+            -- a leatherworker without Dusky Bracers, the card said "You are at the right trainer" and
+            -- named nobody who had it (the user, 2026-11-20). For a recipe the answer is a trainer SEEN
+            -- teaching it, else the Classic trainer for its rank - never just the last one we met.
             local sold = SW.RecipeSource(subject.spell)
-            local where, seen = SW.Trainer.WhereIs(prof, due and due.name or "Expert")
+            local T = SW.Trainer
+            local atOne = T.prof == prof
+            local recipeName = U.RecipeName(subject.spell)
+            local taught, where, seen
+            local right
+            if due then
+                -- a new rank: the trainer has to offer the rank itself, not just be of the profession
+                right = atOne and T.offers[("%s %s"):format(due.name, SW.ProfName(prof))] == true
+                where, seen = T.WhereIs(prof, due.name)
+            else
+                right = atOne and T.services[subject.spell] ~= nil
+                taught = T.TaughtBy(subject.spell)
+                local tier = T.TierFor(subject.learn)
+                where, seen = tier and SW.TrainerHint and SW.TrainerHint(prof, tier) or nil, false
+            end
             if sold and sold.kind == "vendor" then
                 local place = sold.spot and sold.zone and ("%s, %s"):format(sold.zone, sold.spot) or sold.zone or "?"
-                box.where:SetText(("|cffffd100Sold by:|r %s - %s%s"):format(sold.who, place,
+                -- no name when the shop was inside an instance, where the client keeps it from us
+                box.where:SetText(("|cffffd100Sold by:|r %s - %s%s"):format(sold.who or "a vendor", place,
                     sold.limited and ("  |cffff8040limited stock (%d)|r"):format(sold.limited) or ""))
                 where, seen = nil, true
-            elseif SW.Trainer.prof == prof then
+            elseif right then
                 box.where:SetText("|cff40bf40You are at the right trainer.|r")
+            elseif taught then
+                local lead = atOne and ("|cffff8040This trainer doesn't teach %s.|r\n"):format(
+                    due and due.name or recipeName) or ""
+                box.where:SetText(("%s|cffffd100Taught by:|r %s"):format(lead, T.Describe(taught[1])))
+                where, seen = nil, true
+            elseif atOne then
+                box.where:SetText(("|cffff8040This trainer doesn't teach %s.|r"):format(
+                    due and ("%s %s"):format(due.name, SW.ProfName(prof)) or recipeName))
+                -- the last trainer we met is this one: only the Classic trainer for the rank is left
+                if due then where, seen = SW.TrainerHint and SW.TrainerHint(prof, due.name) or nil, false end
             elseif where and seen then
                 box.where:SetText(("|cffffd100Where:|r %s"):format(where))
+            elseif not due and SW.DB().trainers and SW.DB().trainers[prof] then
+                box.where:SetText(("|cffffd100Where:|r |cff8a8a8ano trainer you have met teaches %s yet.|r"):format(
+                    recipeName))
             else
                 box.where:SetText("|cffffd100Where:|r |cff8a8a8ayou haven't met a "
                     .. SW.ProfName(prof) .. " trainer yet - ask a guard in a capital city.|r")
@@ -856,7 +893,12 @@ local function RefreshNow(f)
                 local mine = orange[1].spell == s.spell and orange[1] or nil
                 local bits = {}
                 if other.guaranteed then bits[#bits + 1] = "always works" end
-                if other.crafts then bits[#bits + 1] = ("about %d crafts"):format(other.crafts or 0) end
+                if other.crafts then
+                    -- and where they stop, when that is short of the step: a count alone read as "to the target"
+                    local short = other.reach and other.target and other.reach < other.target
+                    bits[#bits + 1] = ("about %d crafts%s"):format(other.crafts or 0,
+                        short and (", only to %d"):format(other.reach) or "")
+                end
                 if (other.canMake or 0) > 0 then
                     bits[#bits + 1] = ("you can make %d"):format(other.canMake)
                 elseif (other.missing or 0) > 0 then
@@ -2361,7 +2403,14 @@ local function Build()
         GameTooltip:AddLine(src and ("From: " .. src)
             or "No auction prices yet. Vendor prices are used where we know them; nothing else is priced.",
             0.85, 0.85, 0.85, true)
-        GameTooltip:AddLine("Open the auction house and press Scan prices, or install Auctionator or TSM.", 0.7, 0.7, 0.7, true)
+        -- the way to better prices, unless they already come from an addon that keeps them current
+        if SW.Prices.Status() == "addon" then
+            GameTooltip:AddLine("Auction prices come from your price addon and are as fresh as its data.",
+                0.7, 0.7, 0.7, true)
+        else
+            GameTooltip:AddLine("Open the auction house and press Scan prices, or install Auctionator or TSM.",
+                0.7, 0.7, 0.7, true)
+        end
         GameTooltip:Show()
     end)
     statusHit:SetScript("OnLeave", function() GameTooltip:Hide() end)

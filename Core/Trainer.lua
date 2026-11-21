@@ -32,6 +32,9 @@ end
 function T.Remember(prof)
     if not prof then return end
     local who = UnitName("npc")
+    -- Secret in an instance (see ScanMerchant in Prices.lua): comparing it is a Lua error, and a
+    -- trainer we cannot name is not a place worth telling the next character about.
+    if issecretvalue and issecretvalue(who) then return end
     if not who or who == "" then return end
     local db = SW.DB()
     db.trainers = db.trainers or {}
@@ -47,22 +50,75 @@ function T.Remember(prof)
             if px and py and px > 0 and py > 0 then x, y = math.floor(px * 1000) / 10, math.floor(py * 1000) / 10 end
         end
     end
-    db.trainers[prof] = { who = who, zone = zone, spot = spot, x = x, y = y,
-                          char = UnitName("player"), seen = SW.Now() }
+    local place = { who = who, zone = zone, spot = spot, x = x, y = y,
+                    char = UnitName("player"), seen = SW.Now(),
+                    faction = UnitFactionGroup and UnitFactionGroup("player") or nil }
+    db.trainers[prof] = place
+    -- The same trainer under one key, for the "who teaches this recipe" lists (T.TaughtBy).
+    db.trainerPlaces = db.trainerPlaces or {}
+    local key = who .. "|" .. (zone or "?")
+    db.trainerPlaces[key] = place
     SW.Fire("TRAINER_PLACES")
+    return key
+end
+
+-- WHO TEACHES WHAT, as seen at the trainers themselves: [spell] = { placeKey, ... }, newest first.
+-- A profession has trainers of several ranks and they do not all teach the same recipes - Dusky
+-- Bracers is on the Artisan and Master leatherworkers' lists and not on the others - so "the last
+-- Leatherworking trainer you met" is no answer to "where do I learn this". Only what a trainer's own
+-- list showed is, and the client data has no trainer lists at all, so we keep what we read.
+local MAX_TEACHERS = 4
+local function Teach(db, spell, key)
+    db.taughtBy = db.taughtBy or {}
+    local list = db.taughtBy[spell] or {}
+    for i = #list, 1, -1 do
+        if list[i] == key then table.remove(list, i) end
+    end
+    table.insert(list, 1, key)
+    while #list > MAX_TEACHERS do list[#list] = nil end
+    db.taughtBy[spell] = list
+end
+
+-- The trainers seen teaching `spell`, newest first, or nil. The saved table is account-wide, so a
+-- trainer a character of the other faction met is left out: Una in Thunder Bluff is no help to a
+-- night elf. A place saved before factions were recorded is kept - we cannot tell.
+function T.TaughtBy(spell)
+    local db = SW.DB()
+    local list = db.taughtBy and db.taughtBy[spell]
+    if not list then return nil end
+    local mine = UnitFactionGroup and UnitFactionGroup("player") or nil
+    local out = {}
+    for _, key in ipairs(list) do
+        local p = db.trainerPlaces and db.trainerPlaces[key]
+        if p and (not p.faction or not mine or p.faction == mine) then out[#out + 1] = p end
+    end
+    return #out > 0 and out or nil
+end
+
+-- "Una - Thunder Bluff, the Middle Rise (45, 52)", and who found it when it was another character.
+function T.Describe(p)
+    local place = p.spot and p.zone and ("%s, %s"):format(p.zone, p.spot) or p.zone or "somewhere you have been"
+    local at = (p.x and p.y) and (" (%.0f, %.0f)"):format(p.x, p.y) or ""
+    local mine = p.char == UnitName("player")
+    return ("%s - %s%s%s"):format(p.who, place, at,
+        mine and "" or ("  |cff8a8a8a(found by %s)|r"):format(p.char or "?"))
+end
+
+-- The rank of trainer a recipe is taught at, for the Classic hint when no trainer has been seen
+-- teaching it: anything from 200 is on the Artisan lists, from 125 on the Expert ones, and below that
+-- any trainer in a capital has it (TrainerHints names none).
+function T.TierFor(learn)
+    learn = learn or 0
+    if learn >= 200 then return "Artisan" end
+    if learn >= 125 then return "Expert" end
+    return nil
 end
 
 -- One line about where to find a trainer for this profession, and whether it is something we saw
 -- ourselves (true) or Classic knowledge that may be wrong in Forever (false).
 function T.WhereIs(prof, tier)
     local seen = SW.DB().trainers and SW.DB().trainers[prof]
-    if seen and seen.who then
-        local place = seen.spot and seen.zone and ("%s, %s"):format(seen.zone, seen.spot) or seen.zone or "somewhere you have been"
-        local at = (seen.x and seen.y) and (" (%.0f, %.0f)"):format(seen.x, seen.y) or ""
-        local mine = seen.char == UnitName("player")
-        return ("%s - %s%s%s"):format(seen.who, place, at,
-            mine and "" or ("  |cff8a8a8a(found by %s)|r"):format(seen.char or "?")), true
-    end
+    if seen and seen.who then return T.Describe(seen), true end
     return tier and SW.TrainerHint and SW.TrainerHint(prof, tier) or nil, false
 end
 
@@ -162,6 +218,7 @@ end
 
 
 T.services = {}     -- [spell] = { index, type } for the open trainer
+T.offers = {}       -- [service name] = true for the open trainer, rank-ups ("Artisan Leatherworking") too
 T.prof = nil        -- profession of the open trainer
 
 -- Match every service to a recipe. Recipe names aren't unique (two "Faction Banner"s, two "Dark Leather
@@ -169,6 +226,7 @@ T.prof = nil        -- profession of the open trainer
 -- name is only used for services that make no item.
 local function Read()
     wipe(T.services)
+    wipe(T.offers)
     T.prof = nil
     Index()
     local db = SW.DB()
@@ -197,13 +255,14 @@ local function Read()
         for p, c in pairs(nameCount) do if c > bestN then prof, bestN = p, c end end
     end
     T.prof = prof
-    T.Remember(prof)
+    local here = T.Remember(prof)          -- nil when the trainer cannot be named (an instance)
 
     -- 2. each service -> its recipe in that profession
     local learned = 0
     for i = 1, (prof and n or 0) do
         local name, kind = ServiceInfo(i)
         if name and kind ~= "header" then
+            T.offers[name] = true
             local spell
             local id = LinkItem(i)
             for _, hit in ipairs(id and byItem[id] or {}) do
@@ -213,6 +272,7 @@ local function Read()
             if spell then
                 T.services[spell] = { index = i, type = kind, prof = prof }
                 db.trainerSeen[spell] = true
+                if here then Teach(db, spell, here) end
                 local _, rank = GetTrainerServiceSkillReq(i)
                 local cost = GetTrainerServiceCost and GetTrainerServiceCost(i)
                 if rank and rank > 0 and db.learnRanks[spell] ~= rank then
@@ -320,6 +380,7 @@ SW.On("TRAINER_CLOSED", function()
     RestoreFilters()
     deepDone = false
     wipe(T.services)
+    wipe(T.offers)
     T.prof = nil
     SW.Fire("TRAINER_CHANGED")
 end)

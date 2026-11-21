@@ -225,7 +225,11 @@ ScanOpen = function()
     for spell in pairs(known) do if not p.known[spell] then changed = true end end
     for spell in pairs(p.known) do if not known[spell] then changed = true end end
     p.known = known
-    SW.dbg("scanned %s: rank %d/%d", SW.ProfName(id), p.rank, p.max)
+    -- Only when it says something: the list updates on every bag change while the window is open, and
+    -- a debug log of fifteen identical "scanned" lines hid the two lines that mattered (2026-11-20).
+    if changed or rankChanged or pendingOpen then
+        SW.dbg("scanned %s: rank %d/%d%s", SW.ProfName(id), p.rank, p.max, changed and ", recipes changed" or "")
+    end
     if changed then SW.Fire("RECIPES_CHANGED", id) end
     if rankChanged then SW.Fire("RANKS_CHANGED", id) end
     if pendingOpen or (before and id ~= before) then

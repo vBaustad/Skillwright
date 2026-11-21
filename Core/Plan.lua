@@ -37,7 +37,10 @@ function Plan.Count(id, withBank)
     return C_Item.GetItemCount(id, withBank) or 0
 end
 
-function Plan.Invalidate(prof)
+-- `why` is for /skw debug only: "the step changes every time I open the window or craft" (the user,
+-- 2026-11-20) could not be reproduced offline, so every re-plan now says what set it off.
+function Plan.Invalidate(prof, why)
+    SW.dbg("re-planning %s: %s", prof and SW.ProfName(prof) or "every profession", why or "no reason given")
     Plan.ForgetShopping(prof)
     Plan.ForgetOrange(prof)
     if prof then
@@ -554,7 +557,7 @@ function Plan.Prefer(prof, spell)
     else
         Plan.SetActive(prof, nil)
     end
-    Plan.Invalidate(prof)
+    Plan.Invalidate(prof, spell and "you chose a recipe" or "you cleared your choice")
 end
 
 function Plan.Preferred(prof, spell)
@@ -602,6 +605,12 @@ function Plan.Orange(prof, rank, to)
         -- what THIS recipe would take to carry the player to the same skill: an orange one needs fewer
         -- crafts than a yellow one, which is half of why the choice matters
         o.crafts = math.max(1, Plan.CraftsLeft({ from = rank, to = to, yellow = o.yellow, grey = o.grey }, rank))
+        -- HOW FAR THOSE CRAFTS GO. CraftsLeft stops at the recipe's grey, so a recipe that greys before
+        -- the step's target counts crafts to its grey - and "about 67 crafts" beside a step to 225 read
+        -- as 67 Thick Armor Kits to 225, when they reach 215 and the last of them take 20 crafts a
+        -- point (the user, 2026-11-20). `reach` says where they stop; the card names it when it is short.
+        o.target = to
+        o.reach = math.min(to, o.grey or to)
         o.canMake, o.missing, o.unpriced = Affordability(o, o.crafts)
         o.total = o.cost and o.cost * o.crafts or nil
         o.chosen = Plan.Preferred(prof, o.spell) or nil
@@ -786,6 +795,8 @@ function Plan.CraftsLeft(step, rank)
     return math.ceil(sum - 1e-6)
 end
 
+local lastShown = {}     -- [prof] = the recipe the card showed last time, for the debug line below
+
 -- Everything the guide shows about the step you're on.
 function Plan.Current(prof)
     local route = Plan.Route(prof)
@@ -915,6 +926,17 @@ function Plan.Current(prof)
     -- Whatever ends up on the card - the route's own recipe or a substitute - is what the player is
     -- following, and it stays theirs until it goes grey, finishes, or they pick another.
     if not tool and step.spell then Plan.SetActive(prof, step.spell, step.to) end
+    -- /skw debug: the card's recipe changing is the symptom, so it is named with what it replaced
+    if step.spell and step.spell ~= lastShown[prof] then
+        if lastShown[prof] then
+            local function name(spell)
+                return (SW.UI and SW.UI.RecipeName and SW.UI.RecipeName(spell)) or tostring(spell)
+            end
+            SW.dbg("now showing %s instead of %s at skill %d%s", name(step.spell), name(lastShown[prof]), rank,
+                swapped and " (swapped in: the route's recipe cannot be made)" or "")
+        end
+        lastShown[prof] = step.spell
+    end
 
     -- A tool still to make (or buy) comes first: the step can't be crafted without it.
     local tool = Plan.PendingTool(step)
@@ -1129,8 +1151,22 @@ end
 
 for _, ev in ipairs({ "RECIPES_CHANGED", "TRAINER_FACTS", "PRICES_CHANGED", "COLORS_CHANGED" }) do
     SW.Listen(ev, function(prof)
-        if type(prof) == "number" then Plan.Invalidate(prof) else Plan.Invalidate() end
+        if type(prof) == "number" then Plan.Invalidate(prof, ev) else Plan.Invalidate(nil, ev) end
     end)
+end
+
+-- What changed between two "have enough of" lists (comma-separated item IDs), as words for the debug line.
+local function HaveDiff(before, after)
+    local was, now = {}, {}
+    for id in (before or ""):gmatch("%d+") do was[id] = true end
+    for id in (after or ""):gmatch("%d+") do now[id] = true end
+    local parts = {}
+    local function name(id)
+        return (C_Item.GetItemNameByID and C_Item.GetItemNameByID(tonumber(id))) or ("item " .. id)
+    end
+    for id in pairs(now) do if not was[id] then parts[#parts + 1] = "now 10+ " .. name(id) end end
+    for id in pairs(was) do if not now[id] then parts[#parts + 1] = "under 10 " .. name(id) end end
+    return #parts > 0 and table.concat(parts, ", ") or "the same"
 end
 -- A tool arriving in (or leaving) the bags changes which recipes are possible.
 -- Picking things up shouldn't re-plan constantly: only when the set of tools, or of materials we have
@@ -1144,18 +1180,24 @@ SW.On("BAG_UPDATE_DELAYED", function()
         wipe(haveCache)
         local _, sig = Plan.OwnedTools()
         local changed = ownedSig and sig ~= ownedSig
+        local why = changed and "the tools in your bags changed" or nil
         ownedSig = sig
         if SW.Settings().useOwned ~= false then
             for prof in pairs(cache) do
                 local before = haveSig[prof]
                 Plan.HaveMats(prof)
-                if before and haveSig[prof] ~= before then changed = true end
+                if before and haveSig[prof] ~= before then
+                    changed = true
+                    why = ("%s materials: %s"):format(SW.ProfName(prof), HaveDiff(before, haveSig[prof]))
+                end
             end
         end
-        if changed then Plan.Invalidate() end
+        if changed then Plan.Invalidate(nil, why) end
     end)
 end)
 -- Vendor prices change the plan only a little; re-plan when the merchant closes.
 SW.Listen("MERCHANT_CHANGED", function()
-    if not (MerchantFrame and MerchantFrame:IsShown()) then SW.Debounce("replanVendor", 1, function() Plan.Invalidate() end) end
+    if not (MerchantFrame and MerchantFrame:IsShown()) then
+        SW.Debounce("replanVendor", 1, function() Plan.Invalidate(nil, "a merchant closed (vendor prices)") end)
+    end
 end)

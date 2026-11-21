@@ -1,5 +1,13 @@
 # Skillwright for WoW: Forever
 
+## Unreleased
+
+- **No more Lua errors from shops inside a dungeon.** Opening a merchant in an instance, such as the Grim Guzzler in Blackrock Depths, raised an error, because the game keeps the merchant's name from addons there. A recipe on sale there is still remembered, and the guide says it is sold by "a vendor" at that place.
+- **"You are at the right trainer" only when that trainer teaches it.** The guide said so at any trainer of the profession, even one without the recipe, and then named nobody who had it. Skillwright now remembers which trainers teach which recipes from their own lists, says "This trainer doesn't teach it" when the one you stand at does not, and names a trainer you have seen teaching it. Until you have seen one, an Expert or Artisan recipe names the Classic trainer for that rank.
+- **"Make instead" says where a recipe stops.** A recipe that goes grey before the step is done was offered as "about 67 crafts" beside a step to 225, which read as 67 crafts to 225. They took you to 215, where it goes grey, and the last points there cost 20 crafts each. Such a recipe now says "only to 215", on the card and in the menu.
+- **The price line no longer makes TSM look out of date.** With TSM or Auctionator installed it read "TSM, auction scan 55d ago", which looked like TSM's prices were 55 days old. Your own old scan is not used beside them, so it is no longer named there.
+- **Recipe data from the game's newest client, build 1.60.1.70959.** The five Tailoring bags now ask for one more bolt or cloth, as in the game, and the shopping list counts that. About 40 recipes now have the skill to learn them from the game instead of our estimate, camp recipes go grey a little earlier, Tanning Rack is grey at 125, three new Enchanting recipes are known, and Winter Boots and Disorienting Smog Potion, which the game no longer has, are gone. The levelling routes themselves did not change.
+
 ## 1.1.1
 
 - **The Route tab no longer draws recipe names under their icons.** The first time a recipe list showed after logging in or a /reload, each name in it started underneath its icon, so the first letters were hidden until the page was drawn again. Now it is right the first time.

@@ -129,10 +129,11 @@ function Page.Build(f)
     modeInfo:SetPoint("LEFT", f.mode, "RIGHT", 6, 0)
     checkbox("Prefer materials from vendors", "preferVendor",
         "Recipes whose materials you can simply buy come first, even if that means a few more crafts.",
-        function() Plan.Invalidate() end)
+        function() Plan.Invalidate(nil, "the vendor-materials setting changed") end)
     checkbox("Use materials I already have", "useOwned",
         "Steps you can already make from what's in your bags or bank come first. Valuable (over 1g each) or "
-        .. "rare materials are never counted as free.", function() Plan.Invalidate() end)
+        .. "rare materials are never counted as free.",
+        function() Plan.Invalidate(nil, "the use-my-materials setting changed") end)
     -- Specialization: only Leatherworking and Engineering have one, so the profession it belongs to is
     -- always named (and picked here when the character has both).
     local spec = CreateFrame("Frame", nil, p)
@@ -281,7 +282,7 @@ function Page.Refresh(f, prof)
             for _, s in ipairs(specs) do items[#items + 1] = { value = s, label = s } end
             ctl = U.Segmented(f.specBox, items, math.min(80 * #items, 300), function(v)
                 SW.CharProf(prof).spec = (v ~= "none") and v or nil
-                Plan.Invalidate(prof)
+                Plan.Invalidate(prof, "you picked a specialization")
             end)
             ctl:SetPoint("TOPLEFT", f.specLabel, "BOTTOMLEFT", 0, -4)
             f.specCtl[prof] = ctl

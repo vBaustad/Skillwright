@@ -60,10 +60,16 @@ end
 -- A one-line summary of where prices come from right now.
 function Pr.SourceText()
     local parts = {}
-    if Auctionator and Auctionator.API then parts[#parts + 1] = "Auctionator" end
-    if TSM_API then parts[#parts + 1] = "TSM" end
+    local addon = false
+    if Auctionator and Auctionator.API then parts[#parts + 1] = "Auctionator"; addon = true end
+    if TSM_API then parts[#parts + 1] = "TSM"; addon = true end
     local t = SW.DB().ahScanned or 0
-    if t > 0 then
+    -- Our own scan is named only while it is still used. Beside an addon, a scan past the stale line
+    -- is never asked (OwnScan drops it), and "TSM, auction scan 55d ago" read as TSM's prices being 55
+    -- days old while the TSM app kept them fresh (the user, 2026-11-20). Without an addon the age stays:
+    -- then it is the whole story.
+    local maxAge = (SW.Settings().maxPriceAge or 3) * 86400
+    if t > 0 and (not addon or Now() - t <= maxAge) then
         parts[#parts + 1] = ("auction scan %s"):format(Pr.Ago(t))
     end
     if #parts == 0 then return nil end
@@ -218,7 +224,12 @@ local function ScanMerchant()
     local db = SW.DB()
     local vendor = db.vendor
     local n = GetMerchantNumItems and GetMerchantNumItems() or 0
-    local who = UnitName("npc")
+    -- In an instance the client hides who a unit is from addons: UnitName("npc") is a SECRET string
+    -- there, and comparing one is a Lua error - four of them at the Grim Guzzler in Blackrock Depths
+    -- (2026-11-17), from the `who ~= ""` below. A hidden name is no name, but the shop and the recipe
+    -- are still worth keeping: `hidden` lets the source through without one ("a vendor").
+    local who, hidden = UnitName("npc"), false
+    if issecretvalue and issecretvalue(who) then who, hidden = nil, true end
     local zone, spot = Here()
     for i = 1, n do
         local id = GetMerchantItemID and GetMerchantItemID(i)
@@ -235,7 +246,7 @@ local function ScanMerchant()
         -- A recipe on sale: the client data has no vendor sources at all, so this is worth keeping.
         -- Quietly: a merchant is opened for other reasons and nobody wants chat about it.
         local recipe = id and SW.RecipeByItem(id)
-        if recipe and who and who ~= "" then
+        if recipe and (hidden or (who and who ~= "")) then
             db.sources = db.sources or {}
             db.sources[recipe.spell] = {
                 kind = "vendor", item = id, who = who, zone = zone, spot = spot,
