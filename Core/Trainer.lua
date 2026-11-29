@@ -233,22 +233,30 @@ local function Read()
     local n = GetNumTrainerServices() or 0
 
     -- 1. which profession is this trainer for? The one most of its item links belong to.
+    -- A bar never says: Mining smelts Gold and Truesilver and Alchemy transmutes them, and those two hits
+    -- made the Stormwind mining trainer the user's Alchemy trainer (found in their saved data, 2026-11-22).
+    -- They are the only products of ours another skill line makes (build 70959).
     local profCount = {}
     for i = 1, n do
         local _, kind = ServiceInfo(i)
         local id = kind ~= "header" and LinkItem(i)
-        for _, hit in ipairs(id and byItem[id] or {}) do profCount[hit[1]] = (profCount[hit[1]] or 0) + 1 end
+        if id and not SW.Data.smelting[id] then
+            for _, hit in ipairs(byItem[id] or {}) do profCount[hit[1]] = (profCount[hit[1]] or 0) + 1 end
+        end
     end
     local prof, bestN = nil, 0
     for p, c in pairs(profCount) do if c > bestN then prof, bestN = p, c end end
     if not prof then
-        -- an enchanting trainer's services make no items: fall back to names
+        -- An enchanting trainer's services make no items: fall back to names - but only of services that ask
+        -- for a profession skill. A warlock trainer's Corruption and Nightfall are Blacksmithing recipes by
+        -- name and ask for none; without this it was "our" trainer, filters changed and all.
         local nameCount = {}
         for i = 1, n do
             local name, kind = ServiceInfo(i)
             if name and kind ~= "header" then
+                local _, need = GetTrainerServiceSkillReq(i)
                 for p, names in pairs(byName) do
-                    if names[name] then nameCount[p] = (nameCount[p] or 0) + 1 end
+                    if names[name] and need and need > 0 then nameCount[p] = (nameCount[p] or 0) + 1 end
                 end
             end
         end
@@ -265,10 +273,12 @@ local function Read()
             T.offers[name] = true
             local spell
             local id = LinkItem(i)
+            local named = byName[prof][name]
             for _, hit in ipairs(id and byItem[id] or {}) do
-                if hit[1] == prof then spell = hit[2] break end
+                -- two transmutes make Essence of Earth: of recipes for one item, the one named is the one
+                if hit[1] == prof and (not spell or hit[2] == named) then spell = hit[2] end
             end
-            if not spell and not id then spell = byName[prof][name] end
+            if not spell and not id then spell = named end
             if spell then
                 T.services[spell] = { index = i, type = kind, prof = prof }
                 db.trainerSeen[spell] = true
@@ -384,3 +394,47 @@ SW.On("TRAINER_CLOSED", function()
     T.prof = nil
     SW.Fire("TRAINER_CHANGED")
 end)
+
+-- Whether any recipe is still recorded as taught at this place.
+local function Teaches(db, key)
+    for _, keys in pairs(db.taughtBy or {}) do
+        for _, k in ipairs(keys) do
+            if k == key then return true end
+        end
+    end
+    return false
+end
+
+-- What the mining trainer left in saved data before Read() could tell it apart (2026-11-22): what a bar's
+-- transmute needs and costs, who teaches it, and that trainer as the profession's. Runs at most once
+-- (SkillwrightDB.migrations). A trainer recorded teaching a recipe of ours is real and stays; one we cannot
+-- vouch for goes, and the next visit to a real one puts it back.
+local function ForgetMiningTrainer()
+    local db = SW.DB()
+    if db.migrations.miningNotAlchemy then return end
+    db.migrations.miningNotAlchemy = true
+    for prof, data in pairs(SW.Data.professions) do
+        local fooled, places = false, {}
+        for _, r in ipairs(data[2]) do
+            local spell = r[1]
+            if SW.Data.smelting[r[2]] and db.trainerSeen[spell] then
+                fooled = true
+                for _, key in ipairs(db.taughtBy and db.taughtBy[spell] or {}) do places[key] = true end
+                db.trainerSeen[spell], db.learnRanks[spell] = nil, nil
+                if db.trainerCost then db.trainerCost[spell] = nil end
+                if db.taughtBy then db.taughtBy[spell] = nil end
+            end
+        end
+        if fooled then
+            local last = db.trainers and db.trainers[prof]
+            if last and last.who then
+                local key = last.who .. "|" .. (last.zone or "?")
+                if not Teaches(db, key) then db.trainers[prof], places[key] = nil, true end
+            end
+            for key in pairs(places) do
+                if db.trainerPlaces and not Teaches(db, key) then db.trainerPlaces[key] = nil end
+            end
+        end
+    end
+end
+SW.Listen("LOGIN", ForgetMiningTrainer)

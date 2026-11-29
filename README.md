@@ -37,6 +37,12 @@ skip, or post the materials your route still needs.
 `Data/Recipes.lua` and `Data/Items.lua` are generated from the datamined client by
 `forever-data/tools/gen_skillwright_data.py`; don't edit them by hand.
 
-Trainers don't publish the skill a recipe needs to learn; until you've visited one, Skillwright estimates it
-(conservatively) and marks it as an estimate. Where recipe items drop or are sold isn't in the client data yet,
-so those recipes are used only once you know them.
+The client doesn't carry the skill a trainer asks for a recipe, so Skillwright ships it in its data for nearly
+every trainer recipe; the few it lacks are estimated and marked as an estimate until you've seen a trainer teach
+them. A plan, pattern or recipe a vendor sells for gold to your faction, with no reputation needed, is planned
+from the start like a trainer recipe, and the route says where to buy it. With Cheapest, a plan no vendor sells
+is used when the auction house has it, if that makes the route more than 1g cheaper (turn off Plans from the
+auction house to use vendors only). Every plan the route counts on buying is on the Shopping tab. Recipes you
+have to find otherwise - behind reputation, or not on the auction house - are used once you know them, or once
+you've seen a trainer teach them, and the Route tab's Find the recipe list says who sells each one, which quest
+gives it or what drops it.

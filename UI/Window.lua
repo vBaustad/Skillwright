@@ -71,7 +71,9 @@ local function AllFromVendor(mats)
 end
 
 -- Tags on a route row have to read plainly on their own: if one needs explaining, it is the wrong words.
-local function SourceTag(src)
+local function SourceTag(src, buyPlan, planAt)
+    if buyPlan and planAt == "ah" then return "|cff8a8a8a(buy the plan on the auction house)|r" end
+    if buyPlan then return "|cff8a8a8a(buy the plan from a vendor)|r" end
     if src == "r" then return "|cff8a8a8a(you need the recipe first)|r" end
     if src == "q" then return "|cff8a8a8a(from a quest)|r" end
     if src == "c" then return "|cff8a8a8a(from the camping quest)|r" end
@@ -199,6 +201,7 @@ local function BuildNow(f)
     c.mats = {}
     c.info = U.Text(c, "GameFontHighlightSmall", "LEFT", true)
     c.diverge = U.Text(c, "GameFontHighlightSmall", "LEFT", true)  -- only when the two modes disagree HERE
+    c.better = U.Text(c, "GameFontHighlightSmall", "LEFT", true)   -- only when a new plan would be much better
 
     c.craftBtn = U.Button(c, "Craft", 110, 24)
     c.craftBtn:SetScript("OnClick", CraftClick)
@@ -249,7 +252,7 @@ local function BuildNow(f)
         GameTooltip:AddLine("Replace enchant", 1, 0.82, 0.3)
         GameTooltip:AddLine("Every cast onto the same item asks whether to replace the enchant it already has. "
             .. "With this on, Skillwright answers Yes - only for casts started from its own Craft button, and "
-            .. "never for gear you are wearing.", 0.85, 0.85, 0.85, true)
+            .. "on gear you are wearing only when the new enchant is the same as the one it has.", 0.85, 0.85, 0.85, true)
         GameTooltip:Show()
     end)
     c.autoCB:SetScript("OnLeave", function() GameTooltip:Hide() end)
@@ -309,8 +312,27 @@ local function MatCell(c, i)
     cell = U.IconButton(c, 34)
     cell.count = U.Text(cell, "GameFontHighlightSmall", "CENTER")
     cell.count:SetPoint("TOP", cell, "BOTTOM", 0, -2)
+    -- how many ONE craft takes, on the icon where the game puts a count; under it, have/need for the step
+    cell.per = cell:CreateFontString(nil, "OVERLAY", "NumberFontNormal")
+    cell.per:SetPoint("BOTTOMRIGHT", cell, "BOTTOMRIGHT", -1, 2)
     c.mats[i] = cell
     return cell
+end
+
+-- "60/84" under an icon read as "84 for one craft" (the user's screenshot, 2026-11-21): the game's own
+-- reagent list writes have/PER-CRAFT, ours have/whole step. So the icon carries the per-craft amount and
+-- the heading says how many crafts the totals are for.
+local function PerCraft(cell, per)
+    cell.per:SetText(per and per > 0 and ("x%d"):format(per) or "")
+end
+
+-- What a new plan would gain over the route being followed (Plan.Better), in one line.
+local function BetterLine(kind, by)
+    if kind == "gold" then
+        return ("|cffffd100Prices have moved:|r |cff8a8a8aa new plan would cost about|r %s |cff8a8a8aless.|r")
+            :format(SW.MoneyShort(by))
+    end
+    return ("|cffffd100A new plan would take about %d fewer crafts.|r"):format(by)
 end
 
 -- A row with an icon and a line of text (Up next, gap options).
@@ -478,6 +500,15 @@ StepTooltip = function(step)
         end
         if step.source == "c" then
             tt:AddLine((CAMP_QUEST_HINT:gsub("^%l", string.upper)), 0.7, 0.7, 0.7, true)
+        elseif step.buyPlan then
+            -- the plan the route counts on buying: from whom, where, for how much
+            if step.planAt == "ah" then
+                tt:AddLine(("Buy the plan on the auction house, about %s - you learn it from skill %d")
+                    :format(SW.MoneyShort(step.buyPlan), step.learn or 1), 0.7, 0.7, 0.7, true)
+            else
+                tt:AddLine(("Buy the plan from skill %d"):format(step.learn or 1), 0.7, 0.7, 0.7)
+            end
+            U.OriginLines(tt, step.spell)
         elseif step.source ~= "r" and step.source ~= "q" then
             tt:AddLine(("Learn at a trainer from skill %d%s"):format(step.learn or 1,
                 step.learnEstimated and " (estimate)" or ""), 0.7, 0.7, 0.7)
@@ -549,7 +580,7 @@ local function RefreshNow(f)
 
     local cp = SW.CharProf(prof)
     local have = cp.has
-    for _, w in ipairs({ c.learn, c.why, c.alts, c.learnBox, c.diverge, c.warn, c.matsHead, c.info, c.craftBtn, c.buyBtn, c.trainBtn,
+    for _, w in ipairs({ c.learn, c.why, c.alts, c.learnBox, c.diverge, c.better, c.warn, c.matsHead, c.info, c.craftBtn, c.buyBtn, c.trainBtn,
                          c.targetLabel, c.targetSlot, c.targetText, c.autoCB }) do
         w:Hide()
         if w.line then w.line:Hide() end
@@ -776,7 +807,8 @@ local function RefreshNow(f)
                 local tier = T.TierFor(subject.learn)
                 where, seen = tier and SW.TrainerHint and SW.TrainerHint(prof, tier) or nil, false
             end
-            if sold and sold.kind == "vendor" then
+            -- a vendor can sell the recipe item of what a trainer teaches: under "learn at a trainer", the trainer
+            if sold and sold.kind == "vendor" and not (right or taught) then
                 local place = sold.spot and sold.zone and ("%s, %s"):format(sold.zone, sold.spot) or sold.zone or "?"
                 -- no name when the shop was inside an instance, where the client keeps it from us
                 box.where:SetText(("|cffffd100Sold by:|r %s - %s%s"):format(sold.who or "a vendor", place,
@@ -849,6 +881,14 @@ local function RefreshNow(f)
                 how = "this trainer teaches it"
             elseif b.source == "c" then
                 how = "the camping quest teaches it"
+            elseif b.buyPlan then
+                -- the route counts on this plan: say where to buy it, not "find the recipe"
+                local where = b.planAt ~= "ah" and U.PlanVendor(b.spell)
+                how = (b.planAt == "ah"
+                        and ("buy the plan on the auction house, about %s, from skill %d")
+                            :format(SW.MoneyShort(b.buyPlan), b.learn or 1))
+                    or (where and ("buy the plan from %s, from skill %d"):format(where, b.learn or 1))
+                    or ("a vendor sells the plan, from skill %d"):format(b.learn or 1)
             elseif b.source == "r" then
                 how = "you need to find the recipe"
             else
@@ -952,6 +992,8 @@ local function RefreshNow(f)
         end
 
         -- Materials
+        local n = cur.left or 1
+        c.matsHead:SetText(tool and "Materials for it" or ("Materials for %d craft%s"):format(n, n == 1 and "" or "s"))
         place(c.matsHead, 4, 14, 14)
         c.matsHead.line:Show()
         local perRow = math.max(1, math.floor((width - 8) / 64))
@@ -971,6 +1013,7 @@ local function RefreshNow(f)
                     0.7, 0.7, 0.7, 1, 1, 1)
             end)
             cell.count:SetText(("%s%d|r/%d"):format(m.have >= m.need and "|cff40bf40" or "|cffff6060", m.have, m.need))
+            PerCraft(cell, m.per)
             cell:Show()
             if m.short > 0 then SW.Prices.AddToBuy(vendorBuy, m.id, m.short, m.full or m.unit) end
             if m.bank > 0 then bankLines[#bankLines + 1] = ("%d %s"):format(m.bank, ItemText(m.id)) end
@@ -997,9 +1040,13 @@ local function RefreshNow(f)
                 partial and " |cff8a8a8a(only what we can price)|r" or "")
             if back and back > 0 and out and out > 0 then
                 local net = out - back
+                -- "it pays for itself" did not say what pays or how (the user asked, 2026-11-21): it is what
+                -- a VENDOR gives for what this step makes, against what is still to buy - not the auction
+                -- house, and not the materials already in the bags
                 line = line .. (net > 0
-                    and ("|cff8a8a8a - about|r %s |cff8a8a8aafter you sell them.|r"):format(SW.MoneyShort(net))
-                    or ("|cff40bf40 - it pays for itself.|r"))
+                    and ("|cff8a8a8a - about|r %s |cff8a8a8aonce you sell what you make to a vendor.|r")
+                        :format(SW.MoneyShort(net))
+                    or ("|cff40bf40 - selling what you make to a vendor gives it back.|r"))
             else
                 line = line .. "."
             end
@@ -1113,6 +1160,14 @@ local function RefreshNow(f)
         place(c.diverge, 4, 4)
     end
 
+    -- The route being followed does not follow prices; when a new plan would be much better, say so here
+    -- as well as on the Route tab, since this is the page people look at (Plan.Better).
+    local better, by = Plan.Better(prof)
+    if better then
+        c.better:SetText(BetterLine(better, by) .. " |cff8a8a8aPlan again is on the Route tab.|r")
+        place(c.better, 4, 8)
+    end
+
     c:SetHeight(-y + 10)
 end
 
@@ -1126,6 +1181,20 @@ local function BuildRoute(f)
     f.sf, f.c = sf, sf.child
     f.rows = {}
     f.note = U.Text(sf.child, "GameFontHighlightSmall", "LEFT", true)
+    f.plan = U.Text(sf.child, "GameFontHighlightSmall", "LEFT", true)
+    f.replan = U.Button(sf.child, "Plan again", 110, 22)
+    f.replan:SetScript("OnClick", function()
+        if win.prof then SW.Plan.Replan(win.prof) end
+        SW.RefreshWindow()
+    end)
+    f.replan:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:AddLine("Plan again", 1, 0.82, 0.3)
+        GameTooltip:AddLine("Work the route out again from today's prices and what you have now. The "
+            .. "route you are following is replaced.", 0.85, 0.85, 0.85, true)
+        GameTooltip:Show()
+    end)
+    f.replan:SetScript("OnLeave", function() GameTooltip:Hide() end)
     -- the only handle on the Route page from outside this file. Like win.card, which existed for
     -- the same reason: without one the page cannot be asked anything.
     win.routePage = f
@@ -1307,9 +1376,15 @@ local function DrawTrainable(f, prof, c, y, n)
                 -- than a wrong number.
                 local useLevel = row.item and row.item > 0 and C_Item and C_Item.GetItemInfo
                     and select(5, C_Item.GetItemInfo(row.item))
+                -- How to get it, for a recipe no trainer teaches: one word on the row (vendor, drop,
+                -- quest...), and who, where and for which faction when you point at it.
+                local fromRecipe = row.source == "r" or row.source == "q"
+                local word = fromRecipe and U.OriginWord(row.spell)
                 r.right:SetText((row.estimated and "|cffff8040*?|r " or "")
+                    .. (word and ("|cff8a8a8a%s|r  "):format(word) or "")
                     .. ((useLevel and useLevel > 1) and ("|cff8a8a8alvl %d|r"):format(useLevel) or ""))
-                r.tipItem, r.tipSpell, r.tipExtra = row.item, row.spell, nil
+                r.tipItem, r.tipSpell = row.item, row.spell
+                r.tipExtra = fromRecipe and function(tt) U.OriginLines(tt, row.spell) end or nil
                 r:SetScript("OnMouseUp", nil)
                 r:ClearAllPoints()
                 r:SetPoint("TOPLEFT", c, "TOPLEFT", 12, y)
@@ -1330,14 +1405,16 @@ local function RefreshRoute(f)
     HidePool(f.rows, 1)
     if not route then
         f.note:SetText(Plan.Solving(prof) and "|cff8a8a8aWorking out your route...|r" or "")
+        f.plan:Hide()
+        f.replan:Hide()
         return
     end
     local rank = math.max(1, SW.Prof.Rank(prof))
     local y, n = -2, 0
-    -- HOW MUCH OF THE ROUTE TO DRAW. All of it pushed everything under it off the page, and the
-    -- list below went unseen. The steps that do not fit are named in a line rather than dropped.
-    local SHOW_STEPS = 8
-    local drawnSteps, skippedSteps = 0, 0
+    -- ALL OF THE ROUTE (the owner, 2026-11-29: "vil kunne se hele planen, det er viktigst"). It was cut
+    -- at eight steps with "... and 10 more steps" under them, so the lists below would not be pushed off
+    -- the page - but the route is what the page is for. The page scrolls, and the - on the bar folds the
+    -- route away for whoever wants the lists below instead.
     local routeOpen = SW.Settings().routeOpen ~= false
 
     -- The route folds away like the groups below it: same bar, same + and -, same saved state.
@@ -1366,7 +1443,6 @@ local function RefreshRoute(f)
     rhead:SetPoint("RIGHT", c, "RIGHT", 0, 0)
     rhead:Show()
     y = y - HEADER
-    if not routeOpen then SHOW_STEPS = 0 end
     local owned = Plan.OwnedTools()
     for _, row in ipairs(Plan.Rows(prof) or {}) do
         -- A trainer visit is a step of the route: it is the thing to do next when you reach that rank.
@@ -1397,13 +1473,8 @@ local function RefreshRoute(f)
             r:Show()
             y = y - ROW - 1
         end
-        local s = row.step
-        if s and s.to > rank and drawnSteps >= SHOW_STEPS then
-            skippedSteps = skippedSteps + 1
-            s = nil
-        end
+        local s = routeOpen and row.step or nil
         if s and s.to > rank then
-            drawnSteps = drawnSteps + 1
             -- what this step needs before it can be crafted at all: a tool you don't have, or
             -- the workstation it is made at - which you build, and which the route never said
             for _, t in ipairs(s.prereqs or {}) do
@@ -1434,7 +1505,7 @@ local function RefreshRoute(f)
             local known = SW.Prof.Knows(prof, s.spell)
             local guessed = not known and s.learnEstimated
             r.text:SetText((known and "" or (guessed and "|cffff8040*?|r " or "|cffff8040*|r "))
-                .. U.RecipeName(s.spell) .. " " .. SourceTag(s.source) .. MatsTag(s))
+                .. U.RecipeName(s.spell) .. " " .. SourceTag(s.source, s.buyPlan, s.planAt) .. MatsTag(s))
             local crafts = current and Plan.CraftsLeft(s, rank) or s.crafts
             r.right:SetText(("x%d  %s"):format(crafts, Cost(crafts * Plan.StepCost(s), partial)))
             r.tipItem, r.tipSpell, r.tipExtra = s.item, s.spell, StepTooltip(s)
@@ -1453,31 +1524,46 @@ local function RefreshRoute(f)
     -- The total is what someone is looking for; the legend only earns its line when a marker is
     -- actually on screen above it. Every reason moved to the hover on the total.
     local notes, why = {}, {}
-
     local restCrafts, restCost = Plan.Remaining(prof)
+
     if restCrafts > 0 then
         notes[#notes + 1] = ("|cff8a8a8aAbout|r |cffffd100%d|r |cff8a8a8acrafts and|r |cffffd100%s|r "
             .. "|cff8a8a8aleft, skill %d to %d.|r"):format(restCrafts, SW.MoneyShort(restCost), rank, route.to)
     end
 
-    if skippedSteps > 0 and routeOpen then
-        n = n + 1
-        local more = RouteRow(f, n)
-        more.bg:Hide()
-        more.icon:SetTexture(nil)
-        if more.rarity then more.rarity:Hide() end
-        more.range:SetText("")
-        more.text:SetText(("|cff8a8a8a... and %d more steps, to skill %d|r")
-            :format(skippedSteps, route.to))
-        more.right:SetText("")
-        more.tipItem, more.tipSpell, more.tipExtra = nil, nil, nil
-        more:SetScript("OnMouseUp", nil)
-        more:ClearAllPoints()
-        more:SetPoint("TOPLEFT", c, "TOPLEFT", 4, y)
-        more:SetPoint("RIGHT", c, "RIGHT", -4, 0)
-        more:Show()
-        y = y - ROW
+    -- WHEN THIS ROUTE WAS MADE, AND A WAY TO MAKE ANOTHER (2026-11-21). The route is kept while it is
+    -- followed, so the page says from when and on what prices, and what the rest costs at today's -
+    -- and when the route had to make a new plan itself, why.
+    local frozen, remade = Plan.Frozen(prof), Plan.replanned[prof]
+    local planLines = {}
+    if remade and remade.why then
+        planLines[#planLines + 1] = ("|cffff8040New route at %s:|r |cff8a8a8a%s.|r")
+            :format(date("%H:%M", remade.at), remade.why)
     end
+    if frozen and frozen.at then
+        local today = date("%Y%m%d", frozen.at) == date("%Y%m%d")
+        local when = today and date("%H:%M", frozen.at) or date("%d %b, %H:%M", frozen.at)
+        local cost = (restCrafts > 0 and (restCost or 0) > 0)
+            and (" - about %s left at today's prices"):format(SW.MoneyShort(restCost)) or ""
+        planLines[#planLines + 1] = ("|cff8a8a8aPlanned %s%s%s. It stays as it is while you follow it.|r")
+            :format(when, frozen.src and (" (prices: " .. frozen.src .. ")") or "", cost)
+    end
+    local better, by = Plan.Better(prof)
+    if better then planLines[#planLines + 1] = BetterLine(better, by) end
+    if #planLines > 0 then
+        f.plan:SetText(table.concat(planLines, "\n"))
+        f.plan:ClearAllPoints()
+        f.plan:SetPoint("TOPLEFT", c, "TOPLEFT", 4, y - 6)
+        f.plan:SetWidth(c:GetWidth() - 10)
+        f.plan:Show()
+        y = y - 6 - f.plan:GetStringHeight()
+    else
+        f.plan:Hide()
+    end
+    f.replan:ClearAllPoints()
+    f.replan:SetPoint("TOPLEFT", c, "TOPLEFT", 4, y - 4)
+    f.replan:Show()
+    y = y - 30
 
     -- the legend, only for the markers that are really up there
     local anyUnlearned, anyEstimated = false, false
@@ -1541,7 +1627,7 @@ local function RefreshRoute(f)
                 :format(route.gapAt)
             why[#why + 1] = ("No trainer recipe gives skill past %d. Most of Forever's new recipes "
                 .. "come from recipe items whose drops and vendors aren't known yet, so the plan "
-                .. "can only use one once you have learned it."):format(route.gapAt)
+                .. "can only use one once you have learned it or seen a trainer teach it."):format(route.gapAt)
         end
     end
     local trade = Plan.TradeOff(prof)
@@ -1612,8 +1698,10 @@ local function RefreshShop(f)
         h:SetPoint("TOPLEFT", c, "TOPLEFT", 2, y - 6)
         h:Show(); h.line:Show()
         y = y - 26
-        -- dearest first, and the ones we cannot price last: they still have to be bought.
+        -- the plans to buy first, then dearest first, and the ones we cannot price last: they still have
+        -- to be bought.
         table.sort(g.order, function(a, b)
+            if (a.plan ~= nil) ~= (b.plan ~= nil) then return a.plan ~= nil end
             local av, bv = a.unit and a.need * a.unit or -1, b.unit and b.need * b.unit or -1
             if av ~= bv then return av > bv end
             return a.need > b.need
@@ -1634,7 +1722,16 @@ local function RefreshShop(f)
                     unknown = "no price yet - scan the auction house" })[e.priceSource] or e.priceSource
                 tt:AddDoubleLine("Price each", e.unit and SW.MoneyShort(e.unit) or "|cff8a8a8ano price|r",
                     0.7, 0.7, 0.7, 1, 1, 1)
-                tt:AddLine("Source: " .. src, 0.6, 0.6, 0.6)
+                if e.plan then
+                    -- a plan the route counts on: who sells it, or that the auction house had it
+                    local where = e.plan == "vendor" and U.PlanVendor(e.spell)
+                    tt:AddLine(where and ("Sold by " .. where)
+                        or (e.plan == "ah" and "On the auction house - the price is what it was listed at"
+                            or "Sold by a vendor"), 0.6, 0.6, 0.6, true)
+                    tt:AddLine(("You learn it from skill %d."):format(e.learn or 1), 0.6, 0.6, 0.6)
+                else
+                    tt:AddLine("Source: " .. src, 0.6, 0.6, 0.6)
+                end
             end
             r:ClearAllPoints()
             r:SetPoint("TOPLEFT", c, "TOPLEFT", 6, y)
@@ -1776,10 +1873,13 @@ local function RefreshMini()
                 cell = U.IconButton(m, 28)
                 cell.count = U.Text(cell, "GameFontHighlightSmall", "CENTER")
                 cell.count:SetPoint("TOP", cell, "BOTTOM", 0, -1)
+                cell.per = cell:CreateFontString(nil, "OVERLAY", "NumberFontNormal")
+                cell.per:SetPoint("BOTTOMRIGHT", cell, "BOTTOMRIGHT", -1, 2)
                 m.mats[i] = cell
             end
             cell:Set(mat.id, nil)
             cell.count:SetText(("%s%d|r/%d"):format(mat.have >= mat.need and "|cff40bf40" or "|cffff6060", mat.have, mat.need))
+            PerCraft(cell, mat.per)
             cell:ClearAllPoints()
             local col, row = (i - 1) % perRow, math.floor((i - 1) / perRow)
             cell:SetPoint("TOPLEFT", m, "TOPLEFT", MINI_PAD + col * 44, top - row * 46)

@@ -34,11 +34,13 @@ local HELP = {
       .. "them only vendor prices are known - nothing else is guessed, and the guide shows the shortest route "
       .. "instead of the cheapest." },
     { "Good to know",
-      "|cffffd100Trainer recipes:|r the game doesn't say what skill one needs until you see it at a trainer. "
-      .. "Until then the plan estimates it (marked estimated)."
-      .. "\n\n|cffffd100Recipe drops and vendors|r aren't in the game data yet, so the plan uses those recipes "
-      .. "only once you know them - some routes stop before 300. Quest and specialization recipes are listed by "
-      .. "hand. Built from WoW: Forever beta data." },
+      "|cffffd100Trainer recipes:|r Skillwright knows the skill nearly every one needs. The few it doesn't "
+      .. "know it estimates (marked estimated) until you see them at a trainer."
+      .. "\n\n|cffffd100Plans a vendor sells|r for gold are planned from the start, and so are plans on the "
+      .. "auction house when they make Cheapest cheaper. Every one is on the Shopping tab. |cffffd100Recipes you "
+      .. "have to find|r - behind reputation, or not on the auction house - are planned once you know them. On "
+      .. "the Route tab, point at one under Find the recipe to see who sells it, which quest gives it or what "
+      .. "drops it. Built from WoW: Forever data." },
 }
 
 function Page.Build(f)
@@ -129,11 +131,16 @@ function Page.Build(f)
     modeInfo:SetPoint("LEFT", f.mode, "RIGHT", 6, 0)
     checkbox("Prefer materials from vendors", "preferVendor",
         "Recipes whose materials you can simply buy come first, even if that means a few more crafts.",
-        function() Plan.Invalidate(nil, "the vendor-materials setting changed") end)
+        function() Plan.Invalidate(nil, "the vendor-materials setting changed", true) end)
     checkbox("Use materials I already have", "useOwned",
         "Steps you can already make from what's in your bags or bank come first. Valuable (over 1g each) or "
         .. "rare materials are never counted as free.",
-        function() Plan.Invalidate(nil, "the use-my-materials setting changed") end)
+        function() Plan.Invalidate(nil, "the use-my-materials setting changed", true) end)
+    checkbox("Plans from the auction house", "ahPlans",
+        "Cheapest uses a plan no vendor sells - one that drops, or comes from a quest - when the auction house "
+        .. "has it and it makes the route more than 1g cheaper. Off: only plans a vendor sells. Every plan to "
+        .. "buy is on the Shopping tab.",
+        function() Plan.Invalidate(nil, "the auction-house plans setting changed", true) end)
     -- Specialization: only Leatherworking and Engineering have one, so the profession it belongs to is
     -- always named (and picked here when the character has both).
     local spec = CreateFrame("Frame", nil, p)
@@ -193,7 +200,8 @@ function Page.Build(f)
     checkbox("Say Yes to \"replace enchant\" automatically", "autoReplaceEnchant",
         "Only for enchants you start from Skillwright's own Craft button. One you start in the "
         .. "profession window always asks, because there we do not know what you picked - and gear "
-        .. "you are wearing always asks either way, since that enchant is probably one you want.")
+        .. "you are wearing asks too, since that enchant is probably one you want, unless the new enchant is "
+        .. "the same one.")
 
     -- YippYapp: one grouped minimap button for the suite, and whether we are in it. Not a Settings()
     -- field - the library owns that state - so it is set and read on its own, not through f.checks.
@@ -282,7 +290,7 @@ function Page.Refresh(f, prof)
             for _, s in ipairs(specs) do items[#items + 1] = { value = s, label = s } end
             ctl = U.Segmented(f.specBox, items, math.min(80 * #items, 300), function(v)
                 SW.CharProf(prof).spec = (v ~= "none") and v or nil
-                Plan.Invalidate(prof, "you picked a specialization")
+                Plan.Invalidate(prof, "you picked a specialization", true)
             end)
             ctl:SetPoint("TOPLEFT", f.specLabel, "BOTTOMLEFT", 0, -4)
             f.specCtl[prof] = ctl

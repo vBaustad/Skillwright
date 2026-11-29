@@ -201,6 +201,154 @@ function U.RecipeName(spell)
     return "recipe " .. spell
 end
 
+-- HOW TO GET A RECIPE you do not have, from the data (SW.RecipeOrigin): a word for the list row, and the
+-- lines for its tooltip. Vendors and quests of your own faction first; the other faction's are named
+-- only when they are all there is, and say so. NPC and quest names are the data's (English: the client
+-- cannot look up one it has not met); zones come from the client, in the player's own language.
+local ORIGIN_WORD = { v = "vendor", m = "favor", q = "quest", d = "drop", o = "chest", f = "fishing", p = "pickpocket",
+                      c = "crafted" }
+local FAVOR = 3402           -- Merchant's Favor (currencytypes, build 70959)
+
+function U.OriginWord(spell)
+    local src = SW.RecipeOrigin(spell)
+    local k = src and src.k or ""
+    for i = 1, #k do
+        local word = ORIGIN_WORD[k:sub(i, i)]
+        if word then return word end
+    end
+    return nil
+end
+
+-- A zone is an AreaID, named by the client in the player's language - or, the few the client has no
+-- area for, the name itself.
+local function ZoneName(zone)
+    if type(zone) == "string" then return zone ~= "" and zone or nil end
+    if not zone or zone == 0 or not (C_Map and C_Map.GetAreaInfo) then return nil end
+    local ok, name = pcall(C_Map.GetAreaInfo, zone)
+    return ok and type(name) == "string" and name ~= "" and name or nil
+end
+
+-- "Name (Zone)", and for a drop the chance: "Riptear (Tirisfal Glades, 0.98%)"
+local function Who(row, chance)
+    local bits = {}
+    bits[#bits + 1] = ZoneName(row[3])
+    local pct = chance and tonumber(row[4])
+    if pct and pct > 0 then bits[#bits + 1] = ("%.2g%%"):format(pct) end
+    return #bits > 0 and ("%s (%s)"):format(row[2], table.concat(bits, ", ")) or row[2]
+end
+
+local function Names(rows, max, chance)
+    local out = {}
+    for i = 1, math.min(#rows, max) do out[#out + 1] = Who(rows[i], chance) end
+    local text = table.concat(out, ", ")
+    if #rows > max then text = text .. (" and %d more"):format(#rows - max) end
+    return text
+end
+
+local function FavorName()
+    local ok, info = pcall(function()
+        return C_CurrencyInfo and C_CurrencyInfo.GetCurrencyInfo and C_CurrencyInfo.GetCurrencyInfo(FAVOR)
+    end)
+    return ok and type(info) == "table" and type(info.name) == "string" and info.name ~= "" and info.name
+        or "Merchant's Favor"
+end
+
+-- rows this character's faction can use, and the rest. A row with no faction ("" unknown, or AH) is
+-- everyone's.
+local function ByFaction(rows, at)
+    local mine = UnitFactionGroup and UnitFactionGroup("player")
+    local letter = (mine == "Alliance" and "A") or (mine == "Horde" and "H") or nil
+    local own, other = {}, {}
+    for _, r in ipairs(rows or {}) do
+        local f = r[at] or ""
+        if not letter or f == "" or f:find(letter, 1, true) then own[#own + 1] = r else other[#other + 1] = r end
+    end
+    local otherName = (letter == "A" and "Horde") or (letter == "H" and "Alliance") or "the other faction"
+    return own, other, otherName
+end
+
+-- Where to buy a plan the route counts on buying, in one line for a card: "Magnus Frostwake (Western
+-- Plaguelands) - 1g". nil when no vendor of this faction is known to sell it.
+function U.PlanVendor(spell)
+    local src = SW.RecipeOrigin(spell)
+    if not src or not src.p then return nil end
+    local cost = SW.MoneyShort and (" |cff8a8a8a- %s|r"):format(SW.MoneyShort(src.p)) or ""
+    if src.vc then return "a vendor in any capital city" .. cost end
+    local own = ByFaction(src.v, 4)
+    if #own == 0 then return nil end
+    return Names(own, 2) .. cost
+end
+
+function U.OriginLines(tt, spell)
+    local src = SW.RecipeOrigin(spell)
+    if not src then return false end
+    local k = src.k or ""
+    local function has(c) return k:find(c, 1, true) ~= nil end
+    local function line(label, text)
+        tt:AddLine(("|cffffd100%s:|r %s"):format(label, text), 0.9, 0.9, 0.9, true)
+    end
+    tt:AddLine(" ")
+    tt:AddLine("How to get the recipe", 1, 0.82, 0)
+    -- what it costs at the vendor: an item when it is paid in one, else the price
+    local price = src.vi and ("%d %s"):format(src.vi[2] or 1, src.vi[1] or "?")
+        or (src.p and SW.MoneyShort and SW.MoneyShort(src.p)) or nil
+    local cost = price and (" |cff8a8a8a- %s|r"):format(price) or ""
+    if src.v then
+        local own, other, otherName = ByFaction(src.v, 4)
+        if #own > 0 then
+            line("Sold by", Names(own, 3) .. cost)
+        else
+            line("Sold by", Names(other, 3) .. cost .. (" |cffff8040- %s only|r"):format(otherName))
+        end
+    end
+    if src.vc then
+        line("Sold by", "a vendor in every capital city" .. cost)
+    elseif has("v") and not src.v then
+        line("Sold by", "a vendor - we don't know which one yet" .. cost)
+    end
+    if src.m then
+        local own, other, otherName = ByFaction(src.m, 4)
+        local amount = (src.ma or 0) > 0 and (" |cff8a8a8a- %d|r"):format(src.ma) or ""
+        if #own > 0 then
+            line(FavorName(), Names(own, 2) .. amount)
+        else
+            line(FavorName(), Names(other, 2) .. amount .. (" |cffff8040- %s only|r"):format(otherName))
+        end
+    end
+    if src.r then line("Needs", src.r) end
+    if src.q then
+        local own, other, otherName = ByFaction(src.q, 5)
+        local rows = #own > 0 and own or other
+        local q = rows[1]
+        line("Quest", q[2] .. (((q[3] or 0) > 0) and (" (level %d)"):format(q[3]) or "")
+            .. (#rows > 1 and (" and %d more"):format(#rows - 1) or "")
+            .. (#own == 0 and (" |cffff8040- %s only|r"):format(otherName) or ""))
+    elseif has("q") then
+        line("Quest", "a quest gives it")
+    end
+    if src.d then
+        local more = (src.dn or #src.d) - #src.d
+        line("Drops from", Names(src.d, 3, true) .. (more > 0 and (" and %d more"):format(more) or ""))
+    end
+    if src.dz then
+        local zones = {}
+        for _, z in ipairs(src.dz) do zones[#zones + 1] = ZoneName(z) end
+        if #zones > 0 then line("Drops in", table.concat(zones, ", ")) end
+    end
+    if src.w then
+        local levels = src.wl and ("creatures level %d to %d"):format(src.wl[1], src.wl[2])
+        if src.d then
+            if levels then line("World drop", "also from other " .. levels) end
+        else
+            line("Drops", levels and ("a world drop, from " .. levels) or "a world drop - many creatures can carry it")
+        end
+    end
+    if src.o then line("Found in", Names(src.o, 2)) end
+    if has("f") then line("Fishing", "it can be fished up") end
+    if has("p") then line("Pickpocket", "rogues can steal it") end
+    return true
+end
+
 -- Icon of what a recipe makes (the enchant's spell icon for enchants).
 function U.RecipeIcon(item, spell)
     if item and item > 0 then return U.ItemIcon(item) end

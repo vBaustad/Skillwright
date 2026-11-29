@@ -20,7 +20,7 @@ local F_SPELL, F_ITEM, F_QTY, F_LEARN, F_YELLOW, F_GREY, F_UPS, F_SRC, F_STATION
 -- trainer recipe has one - 394 of 394 are blank, which is why the estimate exists at all. So calibrating
 -- against "every recipe whose requirement we know" measures drop and vendor recipes and applies the
 -- answer to trainer recipes: a different population, and usable() only plans an "r" once the player
--- already knows it, where this estimate is never consulted.
+-- knows it or was seen at a trainer with its skill (sourceOf), where this estimate is never consulted.
 --
 -- Against 45 REAL trainer observations (learn ranks this account has read off trainers), yellow sits
 -- this far above the true learn rank: nine at +0, two at +5, then a long cluster at +30 and +40, max +55.
@@ -180,6 +180,65 @@ end
 -- Recipes only one faction can learn (the data lists both as trainer recipes).
 local FACTION_ONLY = { [1229504] = "Horde", [1263425] = "Alliance" }   -- Faction Banner
 
+-- Where a recipe comes from. The data says "r" whenever a recipe item exists, and trainers teach some of
+-- those all the same: 30 on this account's own trainers' lists, every one left out of the plan while
+-- trainerSeen was written and read by nothing (2026-11-22). A trainer's list outranks the code - but only
+-- with the skill it asked for beside it, since a class trainer's look-alike (Corruption) left sightings
+-- without one.
+local function sourceOf(r, opts)
+    local src = r[F_SRC]
+    if (src == "r" or src == "q") and opts and opts.trainerSeen and opts.trainerSeen[r[F_SPELL]] then
+        local need = opts.learnRanks and opts.learnRanks[r[F_SPELL]]
+        if need and need > 0 then return "t" end
+    end
+    return src
+end
+Solver.Source = sourceOf
+
+-- A plan, pattern, formula or recipe you can simply BUY: sold for gold by a vendor your faction can reach,
+-- with no reputation in the way. Its price in copper, or nil.
+--
+-- Until 2026-11-29 nothing bought counted until it was learned, so a character who did not have the plan
+-- yet got a route without it - and from 250 up most of Blacksmithing IS plans. The owner's mage saw a
+-- preview grind 89 Truesilver Champions from 266 to 285 (2670 Mithril Bars, 534 Star Rubies) and stop
+-- there, and a real route changed under the player the day they bought a plan. Measured on the owner's own
+-- trainer scans and TSM prices, counting vendor plans took Blacksmithing 1-300 from 869g with a dead end at
+-- 285 to 315g all the way, Engineering from 105g (dead end at 290) to 31g, Alchemy from 558g to 186g.
+-- Reputation stays out: a plan that needs it to be learned needs it wherever it was bought.
+--
+-- The auction house too (the owner, the same day): a plan from a drop, a quest or Merchant's Favor is often
+-- on the auction house, and with a market price for the plan item itself (opts.market - TSM, Auctionator or
+-- our own scan) it can be bought like any material. Only when nobody sells it for gold, and only with
+-- opts.ahPlans: "Plans from the auction house" is the player's to turn off.
+-- Returns the price in copper and where: "vendor" or "ah". nil when it cannot simply be bought.
+local FACTION_LETTER = { Alliance = "A", Horde = "H" }
+local function vendorPrice(info, opts)
+    if info.vi or not (info.p and info.p > 0) then return nil end
+    if not (info.k or ""):find("v", 1, true) then return nil end
+    if info.vc then return info.p end                       -- every capital city sells it
+    local mine = opts and opts.faction and FACTION_LETTER[opts.faction]
+    for _, v in ipairs(info.v or {}) do
+        local f = v[4] or ""
+        if f == "" or not mine or f:find(mine, 1, true) then return info.p end
+    end
+end
+local function planPrice(r, opts)
+    local ritem = r[F_RITEM]
+    if not ritem or ritem <= 0 then return nil end
+    -- the skill to learn it has to be in the data: a guessed requirement would plan it too early
+    if (r[F_LEARN] or 0) <= 0 then return nil end
+    local info = SW.Data.sources and SW.Data.sources[ritem]
+    if info and info.r then return nil end
+    local p = info and vendorPrice(info, opts)
+    if p then return p, "vendor" end
+    if opts and opts.ahPlans and opts.market then
+        local ah = opts.market(ritem)
+        if type(ah) == "number" and ah > 0 then return ah, "ah" end
+    end
+    return nil
+end
+Solver.PlanPrice = planPrice
+
 -- Whether a recipe may be used at all (source + station rules), independent of rank.
 local function usable(r, opts)
     -- Not "this needs a station, so no". You build the station; the only recipes genuinely out of
@@ -189,20 +248,26 @@ local function usable(r, opts)
     if opts.known and opts.known[r[F_SPELL]] then return true end
     local only = FACTION_ONLY[r[F_SPELL]]
     if only and opts.faction and opts.faction ~= only then return false end
-    local src = r[F_SRC]
+    local src = sourceOf(r, opts)
     -- "c": the tier-1 camp recipe, from the quest "Camping 101" at skill 20 (open to everyone)
     if src == "t" or src == "a" or src == "c" then return true end
     -- specialization recipes: when the player has (or plans) that specialization
     local spec = src:match("^s:(.+)$")
     if spec then return opts.spec ~= nil and opts.spec == spec end
-    -- recipe items ("r") and quest rewards ("q"): only once learned, their sources aren't known yet
+    -- a plan a vendor sells for gold is as reachable as a trainer's recipe
+    if src == "r" and planPrice(r, opts) then return true end
+    -- other recipe items ("r") and quest rewards ("q") no trainer was seen teaching: only once learned
     return false
 end
 
 ---------------------------------------------------------------------------------------------------- prices
 
--- Price of one unit, in copper, plus where it came from: "ah", "vendor", "craft" or "unknown".
+-- Price of one unit, in copper, plus where it came from: "ah", "vendor", "craft", "have" or "unknown".
 -- opts.market(id) -> copper|nil is the live market price (auction scan, Auctionator, TSM ...).
+-- Two more values for whoever shows a price or counts what a route uses: `full`, what the shop would
+-- charge - never touched by the discount for owned materials, including one made from owned materials
+-- (a bolt of linen made of linen in the bags used to show the bags' discount as its price) - and `base`,
+-- where the material comes from once what is owned runs out ("craft" for a bolt made from cloth).
 function Solver.NewPricer(prof, opts)
     local cache, busy = {}, {}
     local makers = {}
@@ -212,37 +277,48 @@ function Solver.NewPricer(prof, opts)
     local pricer
     pricer = function(id)
         local c = cache[id]
-        if c then return c[1], c[2] end
+        if c then return c[1], c[2], c[3], c[4] end
         local facts = itemFacts(id)
-        local best, src = nil, nil
+        local best, src, full = nil, nil, nil
         local vendor = (opts.vendorPrices and opts.vendorPrices[id]) or (facts and facts[1] > 0 and facts[1])
-        if vendor then best, src = vendor, "vendor" end
+        if vendor then best, src, full = vendor, "vendor", vendor end
         local ah = opts.market and opts.market(id)
-        if ah and ah > 0 and (not best or ah < best) then best, src = ah, "ah" end
+        if ah and ah > 0 then
+            if not best or ah < best then best, src = ah, "ah" end
+            if not full or ah < full then full = ah end
+        end
         -- an intermediate this profession makes (bolts of cloth, cured leather, bars ...)
         local maker = makers[id]
         if maker and not busy[id] then
             busy[id] = true
-            local sum, mats, ok = 0, maker[F_MATS], true
+            local sum, fsum, mats, ok = 0, 0, maker[F_MATS], true
             for i = 1, #mats, 2 do
-                local u, usrc = pricer(mats[i])
+                local u, usrc, uf = pricer(mats[i])
                 if usrc == "unknown" or not u then ok = false break end
                 sum = sum + mats[i + 1] * u
+                fsum = fsum + mats[i + 1] * (uf or u)
             end
             busy[id] = nil
-            if not ok then sum = nil end
-            if sum then
-                sum = sum / max(1, maker[F_QTY])
+            if ok then
+                local qty = max(1, maker[F_QTY])
+                sum, fsum = sum / qty, fsum / qty
                 if not best or sum < best then best, src = sum, "craft" end
+                if not full or fsum < full then full = fsum end
             end
         end
         if not best then src = "unknown" end     -- no vendor, no auction, not craftable: we do not know
-        -- already in the bags or bank (Plan decides what counts: enough of it, and not valuable or rare)
+        local base = src
+        -- already in the bags or bank (Plan decides what counts: enough of it, and not valuable or rare).
+        -- haveShare (set by Solver.Solve) is how much of what the route uses the stock covers: 20 bolts in
+        -- the bags against a route that wants 148 make 20 of them cheap, not all 148 - priced as the
+        -- average of what the route would really pay. Only fully covered counts as "have".
         if opts.haveMats and opts.haveMats[id] and best then
-            best, src = best * HAVE_DISCOUNT, "have"
+            local share = opts.haveShare and opts.haveShare[id] or 1
+            best = best * (1 - (1 - HAVE_DISCOUNT) * share)
+            if share >= 1 then src = "have" end
         end
-        cache[id] = { best, src }
-        return best, src
+        cache[id] = { best, src, full or best, base }
+        return best, src, full or best, base
     end
     return pricer
 end
@@ -377,10 +453,9 @@ function Solver.Interchangeable(prof, rank, opts)
                     -- so `count` is filled in by whoever turns this into a step (Plan.Current)
                     local priced = {}
                     for i = 1, #r[F_MATS], 2 do
-                        local unit, src = price(r[F_MATS][i])
+                        local unit, src, full = price(r[F_MATS][i])
                         priced[#priced + 1] = { id = r[F_MATS][i], per = r[F_MATS][i + 1], unit = unit,
-                                                full = (src == "have") and (unit / HAVE_DISCOUNT) or unit,
-                                                priceSource = src }
+                                                full = full or unit, priceSource = src }
                     end
                     local learn, learnEst = Solver.LearnRank(r, opts)
                     out[#out + 1] = { spell = r[F_SPELL], item = r[F_ITEM], qty = r[F_QTY], mats = r[F_MATS],
@@ -389,7 +464,7 @@ function Solver.Interchangeable(prof, rank, opts)
                                       priced = priced, haveMats = haveAll,
                                       -- what it IS, so a card showing it does not describe the recipe
                                       -- it replaced: where it comes from, what it needs, what it uses
-                                      source = r[F_SRC], recipeItem = r[F_RITEM], station = r[F_STATION],
+                                      source = sourceOf(r, opts), recipeItem = r[F_RITEM], station = r[F_STATION],
                                       tools = r[F_TOOLS], learn = learn, learnEstimated = learnEst }
                 end
             end
@@ -467,7 +542,7 @@ function Solver.GapOptions(prof, rank, opts, price, limit)
             local learn = Solver.LearnRank(r, opts, true)
             local p = Solver.Chance(r[F_YELLOW], r[F_GREY], rank)
             if learn <= rank and p >= 0.5 then
-                list[#list + 1] = { spell = r[F_SPELL], item = r[F_ITEM], source = r[F_SRC], recipeItem = r[F_RITEM],
+                list[#list + 1] = { spell = r[F_SPELL], item = r[F_ITEM], source = sourceOf(r, opts), recipeItem = r[F_RITEM],
                                     yellow = r[F_YELLOW], grey = r[F_GREY], learn = learn,
                                     -- no price for its materials: rank it by crafts, not by a guess
                                     score = ((craftCost(r, price)) or 0) / p, cost = (craftCost(r, price)) }
@@ -491,12 +566,11 @@ end
 local function matsOf(r, crafts, price)
     local out, mats = {}, r[F_MATS]
     for i = 1, #mats, 2 do
-        local unit, src = price(mats[i])
+        local unit, src, full = price(mats[i])
         -- `unit` is what the SOLVER paid (materials in the bags count as nearly free, which is right for
         -- choosing between recipes); `full` is what the shop would charge, for anything shown to a player.
         out[#out + 1] = { id = mats[i], count = mats[i + 1] * crafts, per = mats[i + 1], unit = unit,
-                          full = (src == "have") and unit and (unit / HAVE_DISCOUNT) or unit,
-                          priceSource = src }
+                          full = full or unit, priceSource = src }
     end
     return out
 end
@@ -507,9 +581,11 @@ end
 --   preferVendor  favour recipes whose materials all come from a vendor
 --   known         { [spell] = true } recipes the character has learned
 --   learnRanks    { [spell] = rank } skill needed to learn, seen at trainers
+--   trainerSeen   { [spell] = true } seen on a trainer's list: with a learnRanks entry, a trainer recipe (sourceOf)
 --   vendorPrices  { [item] = copper } unit prices seen on merchants
 --   market        function(item) -> copper|nil
---   haveMats      { [item] = true } materials already in the bags or bank, worth counting as good as owned
+--   haveMats      { [item] = count } materials already in the bags or bank, worth counting as good as owned
+--                 (true instead of a count: as many as the route wants, the old meaning)
 --   owned         { [item] = true } tools the character already has
 --   breaks        { [rank] = true } ranks no step may run through (trainer visits)
 --   stationRank   { [station] = rank } the rank this profession can BUILD each workstation at
@@ -517,7 +593,97 @@ end
 -- step = { from, to, spell, item, qty, crafts, mats = { {id, count, per, unit, priceSource}, ... }, cost, source,
 --          learn, learnEstimated, vendorOnly, prereqs = { tool, ... } }
 -- tool = { tool = true, category, item, cost, and either spell/qty/mats/source/learn (craft it) or buy = true }
+local solveOnce
+
+-- How much of each owned material a route uses, counting what it makes from it: a route of linen capes
+-- uses bolts, and the bolts it does not already have are made from the linen in the bags. Stock is used
+-- first, and only the rest is followed down to what it is made from.
+local function OwnedUse(prof, route, opts)
+    local price = Solver.NewPricer(prof, opts)
+    local makers = {}
+    for _, r in ipairs(SW.Data.professions[prof][2]) do
+        if r[F_ITEM] > 0 and usable(r, opts) and not makers[r[F_ITEM]] then makers[r[F_ITEM]] = r end
+    end
+    local left, use = {}, {}
+    for id, n in pairs(opts.haveMats) do left[id] = type(n) == "number" and n or huge end
+    local function take(id, n, depth)
+        if left[id] then use[id] = (use[id] or 0) + n end
+        local fromStock = min(n, left[id] or 0)
+        if left[id] then left[id] = left[id] - fromStock end
+        local rest = n - fromStock
+        if rest <= 0 or depth > 4 then return end
+        local _, _, _, base = price(id)
+        local maker = makers[id]
+        if base == "craft" and maker then
+            local mats, qty = maker[F_MATS], max(1, maker[F_QTY])
+            for i = 1, #mats, 2 do take(mats[i], rest * mats[i + 1] / qty, depth + 1) end
+        end
+    end
+    for _, s in ipairs(route.steps or {}) do
+        for _, m in ipairs(s.mats or {}) do take(m.id, m.count or 0, 0) end
+    end
+    return use
+end
+
+-- Materials in the bags count at a tenth of their price, so a route uses what you have - but only for as
+-- many as you have. Priced at a tenth however many the route needed, 20 bolts of linen made every bolt
+-- nearly free: the plan went to linen capes and kilts for 148 bolts, and the shopping list asked for 128
+-- more - and buying what it asked made the next plan cheaper still (the user, 2026-11-21: bought Fine
+-- Thread for the kilts, crafted one, and the list went to 136 bolts). So: solve, count what the route
+-- uses of each owned material, and solve again with the discount cut to the share the stock covers.
+-- The share only ever falls, so this ends; three rounds is plenty, and none at all when the stock covers it.
+local solveStocked
+local AH_PLAN_MARGIN = 10000     -- 1g: what a route with plans from the auction house must save to be offered
+
+-- Cheapest with plans from the auction house: worked out with them and without, and the cheaper kept. A
+-- plan's price is spread over the crafts the recipe COULD give, which is only an estimate of the crafts it
+-- will, so on its own a plan could cost a route a little more than it saved (First Aid 1-300: 1.42g
+-- without a manual from the auction house, 1.88g with one, on the owner's prices). Buying a plan is
+-- something to do because it pays, so a route with one has to be the cheaper route, or it is not offered.
 function Solver.Solve(prof, opts)
+    if opts.fixed or not opts.ahPlans or opts.mode == "fast" then return solveStocked(prof, opts) end
+    local with = solveStocked(prof, opts)
+    local without = solveStocked(prof, setmetatable({ ahPlans = false }, { __index = opts }))
+    return Solver.Cheaper(with, without)
+end
+
+--- Of a route with plans from the auction house and one without, the one to offer.
+function Solver.Cheaper(with, without)
+    if not (with and without) then return with or without end
+    -- a route that reaches further wins outright; between two that end alike, the one that costs less
+    local reachW, reachO = with.gapAt or with.to or 0, without.gapAt or without.to or 0
+    if reachW ~= reachO then return reachW > reachO and with or without end
+    -- and it has to save something worth a trip to the auction house: Alchemy's "cheaper" route with a
+    -- plan from there saved four silver on 25g
+    local costW, costO = with.cost or with.knownCost, without.cost or without.knownCost
+    if costW and costO and costO <= costW + AH_PLAN_MARGIN then return without end
+    return with
+end
+
+function solveStocked(prof, opts)
+    -- a route being followed is not chosen again, so there is nothing for the stock to steer
+    if opts.fixed then return solveOnce(prof, opts) end
+    local route = solveOnce(prof, opts)
+    if not (route and opts.haveMats and not opts.haveShare) then return route end
+    local share, plan = {}, opts
+    for _ = 1, 3 do
+        local use = OwnedUse(prof, route, plan)
+        local changed = false
+        for id, stock in pairs(opts.haveMats) do
+            local n = use[id]
+            if type(stock) == "number" and n and n > stock then
+                local s = stock / n
+                if s < (share[id] or 1) - 0.01 then share[id], changed = s, true end
+            end
+        end
+        if not changed then break end
+        plan = setmetatable({ haveShare = share }, { __index = opts })
+        route = solveOnce(prof, plan) or route
+    end
+    return route
+end
+
+function solveOnce(prof, opts)
     local data = SW.Data.professions[prof]
     if not data then return nil end
     local from, to = opts.from or 1, opts.to or 300
@@ -526,9 +692,15 @@ function Solver.Solve(prof, opts)
     local preferVendor = opts.preferVendor
     local price = Solver.NewPricer(prof, opts)
 
+    -- A route being followed keeps the plans it was made with, at the price it was made with: a plan on the
+    -- auction house today can be gone tomorrow, and the route must not fall apart because nobody listed one.
+    local fixedPlan = {}
+    for _, fs in ipairs(opts.fixed or {}) do
+        if fs.plan then fixedPlan[fs.spell] = { fs.plan, fs.planAt } end
+    end
     local cands, bySpell, makers = {}, {}, {}
     for _, r in ipairs(data[2]) do
-        if usable(r, opts) then
+        if usable(r, opts) or fixedPlan[r[F_SPELL]] then
             local cost, vendorOnly, weighted, haveAll, unpriced = craftCost(r, price, preferVendor)
             -- the skill each recipe needs and gives, worked out once: the rank loop below runs 300 times
             local learn = Solver.LearnRank(r, opts, false)
@@ -543,14 +715,31 @@ function Solver.Solve(prof, opts)
             local unlearned = not (opts.known and opts.known[r[F_SPELL]])
             local markup = unlearned and (learnIsGuess and GUESSED_MARKUP or UNLEARNED_MARKUP) or 0
             local staticWeight, kinds = Solver.StaticWeight(r)
-            local c = { r = r, cost = cost, vendorOnly = vendorOnly, weight = weighted, haveMats = haveAll,
-                        unpriced = unpriced, staticWeight = staticWeight, kinds = kinds,
-                        learn = learn, learnFB = learnFB, first = learn < learnFB and learn or learnFB,
-                        markup = markup,
-                        yellow = yellow, grey = grey, ups = max(1, r[F_UPS]) }
-            cands[#cands + 1] = c
-            bySpell[r[F_SPELL]] = c
-            if r[F_ITEM] > 0 and not makers[r[F_ITEM]] then makers[r[F_ITEM]] = r end
+            -- A plan still to buy: what it costs and where. Cheapest spreads its price over the crafts the
+            -- recipe could give - one per point from where it is learned to where it goes grey - so a 300g
+            -- plan has to save real gold to be chosen, and a 2g one hardly counts. The route's total
+            -- charges the price itself, once (below).
+            local planCost, planAt
+            if unlearned and sourceOf(r, opts) == "r" then
+                planCost, planAt = planPrice(r, opts)
+                local kept = fixedPlan[r[F_SPELL]]
+                if not planCost and kept then planCost, planAt = kept[1], kept[2] end
+            end
+            local planEach = planCost and planCost / max(1, (grey - learn) / max(1, r[F_UPS])) or nil
+            -- An auction-house plan is an option, never a need: one whose materials have no price is left
+            -- out, because a single unpriced recipe that could be used turns Cheapest into Fastest from its
+            -- rank on (priceHorizon, below). Counted anyway, they took Tailoring 1-300 from 163g to over
+            -- 3000g on the owner's prices - for a plan nobody had to buy.
+            if not (planAt == "ah" and (unpriced or 0) > 0 and not fixedPlan[r[F_SPELL]]) then
+                local c = { r = r, cost = cost, vendorOnly = vendorOnly, weight = weighted, haveMats = haveAll,
+                            unpriced = unpriced, staticWeight = staticWeight, kinds = kinds,
+                            learn = learn, learnFB = learnFB, first = learn < learnFB and learn or learnFB,
+                            markup = markup, planCost = planCost, planAt = planAt, planEach = planEach,
+                            yellow = yellow, grey = grey, ups = max(1, r[F_UPS]) }
+                cands[#cands + 1] = c
+                bySpell[r[F_SPELL]] = c
+                if r[F_ITEM] > 0 and not makers[r[F_ITEM]] then makers[r[F_ITEM]] = r end
+            end
         end
     end
     -- Recipes that behave the same in the plan - same skill to learn, same yellow/grey, same skill-ups and
@@ -628,8 +817,8 @@ function Solver.Solve(prof, opts)
        and priceHorizon > from and priceHorizon < to then
         local under = { to = priceHorizon, oneObjective = true }
         local over = { from = priceHorizon, mode = "fast", oneObjective = true }
-        local a = Solver.Solve(prof, setmetatable(under, { __index = opts }))
-        local b = Solver.Solve(prof, setmetatable(over, { __index = opts }))
+        local a = solveOnce(prof, setmetatable(under, { __index = opts }))
+        local b = solveOnce(prof, setmetatable(over, { __index = opts }))
         if a and b then return Solver.Join(a, b, priceHorizon) end
         return a or b
     end
@@ -642,6 +831,29 @@ function Solver.Solve(prof, opts)
         return a.r[F_SPELL] < b.r[F_SPELL]
     end)
     local ctx = { owned = opts.owned or {}, makers = makers, opts = opts }
+
+    -- A route the player is already following (Plan keeps it, opts.fixed = { {spell, from, to}, ... }): the
+    -- same recipes over the same ranks, with today's prices, colours and bags worked into the numbers - never
+    -- a different route. "I bought what the list said and now it wants something else" was a route solved
+    -- again for every price tick and every stack in the bags (the user, 2026-11-21). Nil, with the reason,
+    -- when it can no longer be followed: a recipe gone from the data, or one that turns grey (in the game's
+    -- own colours) before the rank its step was meant to reach.
+    local fixedAt
+    if opts.fixed then
+        fixedAt = {}
+        for _, fs in ipairs(opts.fixed) do
+            local c = bySpell[fs.spell]
+            if not c then return nil, ("recipe %s is no longer one we can plan"):format(tostring(fs.spell)) end
+            for rank = max(fs.from, from), min(fs.to, to) - 1 do fixedAt[rank] = c end
+        end
+        for rank = from, to - 1 do
+            local c = fixedAt[rank]
+            if not c then return nil, ("nothing in it covers skill %d"):format(rank) end
+            if Solver.Chance(c.yellow, c.grey, rank) <= 0 then
+                return nil, ("recipe %d turns grey at %d, before its step ends"):format(c.r[F_SPELL], c.grey)
+            end
+        end
+    end
 
     -- can every tool the recipe needs be had by `rank`? (memoised per category and rank)
     local toolMemo = {}
@@ -663,6 +875,11 @@ function Solver.Solve(prof, opts)
     -- per-attempt cost of recipe c at rank `rank`, or nil when it can't give a skill-up there
     local function stepCost(c, rank, fallback, floorOn)
         if rank >= c.grey then return nil end                 -- grey: no skill from it
+        -- An auction-house plan has a price and nothing else to recommend it, and Fastest reads no
+        -- prices - including the stretch of Cheapest past the last rank we can price. Counted there, a
+        -- 114g Greater Arcane Elixir plan saved five crafts and cost the owner's Alchemy route 1-300 more
+        -- than five times what it did without it (25g to 143g).
+        if fast and c.planAt == "ah" then return nil end
         if (fallback and c.learnFB or c.learn) > rank then return nil end
         local r = c.r
         local p = Solver.Chance(c.yellow, c.grey, rank)
@@ -679,7 +896,7 @@ function Solver.Solve(prof, opts)
         -- we do not know what it costs. Not a guess at its price - a refusal to rank it against real ones.
         -- The range is chosen so this cannot normally happen (see priceHorizon); this is the floor under it.
         if not c.weight then return huge end
-        return c.weight * (1 + (c.markup or 0)) / p
+        return (c.weight * (1 + (c.markup or 0)) + (c.planEach or 0)) / p
     end
 
     -- f[rank][ci] = cost of reaching `to` from `rank` crafting cands[ci] now
@@ -707,7 +924,9 @@ function Solver.Solve(prof, opts)
             nextBreak[rank] = caps[i]
         end
     end
-    for rank = to - 1, from, -1 do
+    -- a route being followed (fixedAt) already knows its recipe at every rank: nothing to weigh, so the
+    -- table below is not built at all (the loop runs from to - 1 down to `to`, which is no ranks)
+    for rank = to - 1, fixedAt and to or from, -1 do
         if yield then
             sinceYield = sinceYield + 1
             if sinceYield >= YIELD_EVERY then
@@ -746,7 +965,7 @@ function Solver.Solve(prof, opts)
         end
         if b == huge then
             -- nothing can raise skill at this rank with what we know: plan up to the gap instead
-            local res = Solver.Solve(prof, setmetatable({ to = rank }, { __index = opts }))
+            local res = solveOnce(prof, setmetatable({ to = rank }, { __index = opts }))
             if res and not res.gapAt then
                 res.gapAt, res.gapOptions = rank, Solver.GapOptions(prof, rank, opts, price)
             end
@@ -761,13 +980,15 @@ function Solver.Solve(prof, opts)
     while rank < to do
         local row = f[rank]
         local pick
-        if cur and row[cur] and row[cur] <= best[rank] + SWITCH_PENALTY * bestStep[rank] then
+        if fixedAt then
+            pick = fixedAt[rank]                       -- the candidate itself, not an index into cands
+        elseif cur and row[cur] and row[cur] <= best[rank] + SWITCH_PENALTY * bestStep[rank] then
             pick = cur
         else
             local bv = huge
             for ci, v in pairs(row) do if v < bv then bv, pick = v, ci end end
         end
-        local c = cands[pick]
+        local c = fixedAt and pick or cands[pick]
         local r = c.r
         local p = Solver.Chance(c.yellow, c.grey, rank)
         local ups = c.ups
@@ -775,11 +996,13 @@ function Solver.Solve(prof, opts)
         if pick ~= cur or not step or breaksAt[rank] then
             local learn, est = Solver.LearnRank(r, opts, fb[rank])
             step = { from = rank, to = rank, spell = r[F_SPELL], item = r[F_ITEM], qty = r[F_QTY],
-                     yellow = c.yellow, grey = c.grey, source = r[F_SRC], recipeItem = r[F_RITEM],
+                     yellow = c.yellow, grey = c.grey, source = sourceOf(r, opts), recipeItem = r[F_RITEM],
                      station = r[F_STATION], learn = learn, learnEstimated = est, vendorOnly = c.vendorOnly,
                      haveMats = c.haveMats,
                      attempts = 0, costEach = c.cost, tools = r[F_TOOLS],
-                     alts = c.alts, chosenByPlayer = c.chosenByPlayer }
+                     alts = c.alts, chosenByPlayer = c.chosenByPlayer,
+                     -- a plan still to be bought from a vendor: what it costs, for the card and the total
+                     buyPlan = c.planCost, planAt = c.planAt }
             steps[#steps + 1] = step
         end
         step.attempts = step.attempts + 1 / p
@@ -803,7 +1026,7 @@ function Solver.Solve(prof, opts)
             local learn, est = Solver.LearnRank(mr, opts)
             local tc = bySpell[mr[F_SPELL]]
             list[#list + 1] = { tool = true, category = cat, item = how.id, spell = mr[F_SPELL], qty = mr[F_QTY],
-                                source = mr[F_SRC], learn = learn, learnEstimated = est,
+                                source = sourceOf(mr, opts), learn = learn, learnEstimated = est,
                                 yellow = mr[F_YELLOW], grey = mr[F_GREY],
                                 mats = matsOf(mr, 1, price), cost = tc and tc.cost or (craftCost(mr, price)) }
             planned[how.id] = true
@@ -823,10 +1046,16 @@ function Solver.Solve(prof, opts)
         local st = stationOf[r[F_SPELL]]
         if st then stationRow[st] = r end
     end
-    local builtStation = {}
+    local builtStation, boughtPlan = {}, {}
     for _, s in ipairs(steps) do
         s.crafts = ceil(s.attempts - 1e-6)
         s.cost = s.costEach and s.crafts * s.costEach or nil
+        -- The plan is bought once, on the first step that uses it, and its price is part of that step.
+        -- Every step that uses it keeps buyPlan, so each one says where the plan comes from.
+        if s.buyPlan and not boughtPlan[s.spell] then
+            boughtPlan[s.spell] = true
+            s.cost = s.cost and s.cost + s.buyPlan
+        end
         s.mats = matsOf(bySpell[s.spell].r, s.crafts, price)
         s.prereqs = {}
         for _, cat in ipairs(s.tools or {}) do addTool(s.prereqs, cat, s.from) end
@@ -837,7 +1066,7 @@ function Solver.Solve(prof, opts)
             builtStation[s.station] = true
             local learn, est = Solver.LearnRank(mr, opts)
             s.prereqs[#s.prereqs + 1] = { station = s.station, item = mr[F_ITEM], spell = mr[F_SPELL],
-                                          qty = mr[F_QTY], source = mr[F_SRC], learn = learn,
+                                          qty = mr[F_QTY], source = sourceOf(mr, opts), learn = learn,
                                           learnEstimated = est, yellow = mr[F_YELLOW], grey = mr[F_GREY],
                                           mats = matsOf(mr, 1, price), cost = craftCost(mr, price) }
         end

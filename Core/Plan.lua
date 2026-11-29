@@ -8,6 +8,7 @@ local cache = {}    -- [prof][mode] = route: both modes are kept, so the guide c
 local jobs = {}     -- ["prof:mode"] = { prof, mode, co = coroutine, rank = the rank it was started from }
 
 local stale = {}      -- [prof][mode] = the route we were showing before a re-plan started
+local fresh = {}      -- [prof][mode] = { route, rank }: a new plan worked out beside the one being followed
 
 local function Cached(prof, mode)
     local byMode = cache[prof]
@@ -28,6 +29,74 @@ local function Keep(prof, mode, route)
     cache[prof] = cache[prof] or {}
     cache[prof][mode] = route
 end
+
+-- THE ROUTE YOU FOLLOW STAYS THE ROUTE (the user, 2026-11-21): "I bought everything the shopping list
+-- asked for and now the amounts are wrong" - because the route was solved again for every price tick, every
+-- stack crossing ten in the bags, every trainer visit, and each new answer was a different route. So a plan
+-- is kept per character, profession and mode, saved with the character, and every later solve follows it
+-- (Solver opts.fixed): the same recipes over the same ranks, with today's prices, colours and bags in the
+-- numbers. Only the player starts a new one (Plan again, a recipe they choose, a setting), or the route
+-- itself when it cannot be followed any more (a recipe turns grey before its step ends).
+local function PricesReal()
+    local status = SW.Prices.Status()
+    return status == "addon" or status == "scan"
+end
+
+local function Frozen(prof, mode)
+    local cp = SW.CharProf(prof)
+    return cp and cp.routes and cp.routes[mode]
+end
+
+function Plan.Frozen(prof, mode) return Frozen(prof, mode or SW.Settings().mode) end
+
+-- The steps to follow from `rank`, or nil when there is no plan to follow here.
+local function FixedFor(prof, mode, rank)
+    local f = Frozen(prof, mode)
+    if not (f and f.steps and #f.steps > 0) then return nil end
+    if rank < (f.from or 1) or rank >= (f.to or 0) then return nil end
+    -- made without real prices, it was the shortest route in disguise; once prices arrive it is not kept
+    if mode == "cheap" and not f.priced and PricesReal() then return nil end
+    return f.steps
+end
+
+function Plan.Freeze(prof, mode, route)
+    if not (route and route.steps and #route.steps > 0) or route.gapAt then return end
+    local cp = SW.CharProf(prof)
+    if not cp then return end
+    local steps = {}
+    -- a plan to buy keeps its price and where: an auction listing can be gone by the time you get there,
+    -- and the route it was planned into must not fall apart because of that
+    for _, s in ipairs(route.steps) do
+        steps[#steps + 1] = { spell = s.spell, from = s.from, to = s.to, plan = s.buyPlan, planAt = s.planAt }
+    end
+    cp.routes = cp.routes or {}
+    cp.routes[mode] = { at = time(), from = route.from, to = route.to, steps = steps, priced = PricesReal(),
+                        src = SW.Prices.SourceText() }
+end
+
+Plan.replanned = {}   -- [prof] = { why, at }: the last new plan the route started itself, for the Route tab
+
+-- `prof` nil: every profession of this character; `mode` nil: both modes.
+function Plan.Unfreeze(prof, mode, why, byRoute)
+    local profs = {}
+    if prof then profs[1] = prof else for p in pairs(SW.CharDB().profs or {}) do profs[#profs + 1] = p end end
+    for _, p in ipairs(profs) do
+        local cp = SW.CharProf(p)
+        if cp and cp.routes then
+            if mode then cp.routes[mode] = nil else cp.routes = nil end
+        end
+        if byRoute then Plan.replanned[p] = { why = why, at = time() } else Plan.replanned[p] = nil end
+    end
+    SW.dbg("new route for %s: %s", prof and SW.ProfName(prof) or "every profession", why or "no reason given")
+end
+
+-- A recipe named by ID in a reason from the solver, written as its name.
+local function Readable(why)
+    return (tostring(why or ""):gsub("recipe (%d+)", function(id)
+        local name = C_Spell and C_Spell.GetSpellName and C_Spell.GetSpellName(tonumber(id))
+        return name or ("recipe " .. id)
+    end))
+end
 local runner        -- the frame that drives the background solving
 local Stop          -- takes that frame's OnUpdate away again (defined below)
 local SLICE_MS = 6  -- time per frame given to solving: enough to be quick, small enough not to be seen
@@ -39,23 +108,33 @@ end
 
 -- `why` is for /skw debug only: "the step changes every time I open the window or craft" (the user,
 -- 2026-11-20) could not be reproduced offline, so every re-plan now says what set it off.
-function Plan.Invalidate(prof, why)
+-- `replan`: the player asked for a different route (a setting, a recipe they chose, Plan again), so the one
+-- being followed is let go. Without it the route is only worked out again with the same steps.
+function Plan.Invalidate(prof, why, replan)
     SW.dbg("re-planning %s: %s", prof and SW.ProfName(prof) or "every profession", why or "no reason given")
+    if replan then Plan.Unfreeze(prof, nil, why) end
     Plan.ForgetShopping(prof)
     Plan.ForgetOrange(prof)
     if prof then
         if cache[prof] then stale[prof] = cache[prof] end
         cache[prof] = nil
+        fresh[prof] = nil
         for key, job in pairs(jobs) do
             if job.prof == prof then jobs[key] = nil end
         end
     else
         for p, byMode in pairs(cache) do stale[p] = byMode end
         wipe(cache)
+        wipe(fresh)
         wipe(jobs)
     end
     if not next(jobs) then Stop() end
     SW.Fire("PLAN_CHANGED", prof)
+end
+
+--- "Plan again": a new route from today's prices and bags, in place of the one being followed.
+function Plan.Replan(prof)
+    Plan.Invalidate(prof, "you asked for a new plan", true)
 end
 
 -- True while a route is still being worked out (the guide says so instead of showing nothing).
@@ -78,7 +157,7 @@ local function Drive()
     for key, job in pairs(jobs) do
         local prof, mode = job.prof, job.mode
         while true do
-            local ok, res = coroutine.resume(job.co)
+            local ok, res, followed = coroutine.resume(job.co)
             if not ok then
                 SW.dbg("route for %s failed: %s", SW.ProfName(prof), tostring(res))
                 jobs[key] = nil
@@ -86,8 +165,13 @@ local function Drive()
             end
             if coroutine.status(job.co) == "dead" then
                 jobs[key] = nil
-                if res then
+                if res and job.fresh then
+                    -- only to compare with the route being followed: it is shown nowhere and kept nowhere
+                    fresh[prof] = fresh[prof] or {}
+                    fresh[prof][mode] = { route = res, rank = job.rank }
+                elseif res then
                     Keep(prof, mode, res)
+                    if followed then res.followed = true else Plan.Freeze(prof, mode, res) end
                     if stale[prof] then stale[prof][mode] = nil end
                     if job.t then SW.dbg("solved %s (%s) from %d in %.0f ms", SW.ProfName(prof), mode, job.rank,
                         debugprofilestop() - job.t) end
@@ -101,18 +185,25 @@ local function Drive()
     end
     if not next(jobs) then Stop() end
 end
+-- The harness runs no OnUpdate, so the tests drive the background solving through this.
+Plan.DriveJobs = Drive
 
-local function StartJob(prof, rank, mode)
+-- `isFresh`: a new plan beside the one being followed, only to say whether it would be much cheaper.
+local function StartJob(prof, rank, mode, isFresh)
     mode = mode or SW.Settings().mode
-    local key = ("%d:%s"):format(prof, mode)
+    local key = ("%d:%s"):format(prof, mode) .. (isFresh and ":fresh" or "")
     if jobs[key] then return end
     local opts = Plan.Options(prof, rank)
     opts.mode = mode
     opts.yield = coroutine.yield
+    if not isFresh then opts.fixed = FixedFor(prof, mode, rank) end
     jobs[key] = {
-        prof = prof, mode = mode, rank = rank,
+        prof = prof, mode = mode, rank = rank, fresh = isFresh or nil,
         t = debugprofilestop and debugprofilestop(),
-        co = coroutine.create(function() return SW.Solver.Solve(prof, opts) end),
+        co = coroutine.create(function()
+            if isFresh then return SW.Solver.Solve(prof, opts) end
+            return Plan.SolveFollowing(prof, mode, opts)
+        end),
     }
     if not runner then runner = CreateFrame("Frame") end
     runner:SetScript("OnUpdate", Drive)
@@ -163,6 +254,7 @@ function Plan.Options(prof, from)
         -- only Fastest trades crafts for lighter materials; Cheapest has real prices and uses them
         known = cp.known,
         learnRanks = db.learnRanks,
+        trainerSeen = db.trainerSeen,
         vendorPrices = db.vendor,
         market = SW.Prices.Market,
         -- Recipes that need one of Forever's workstations, and the rank this profession can
@@ -170,6 +262,8 @@ function Plan.Options(prof, from)
         -- without looking, which cost Tailoring 45 skill for a Spinning Wheel it makes at 140.
         stationRank = Plan.StationRanks(prof),
         preferVendor = s.preferVendor,
+        -- plans nobody sells for gold, bought on the auction house at its price ("Plans from the auction house")
+        ahPlans = s.ahPlans ~= false,
         owned = Plan.OwnedTools(),
         haveMats = s.useOwned ~= false and Plan.HaveMats(prof) or nil,
         spec = Plan.Spec(prof),
@@ -239,7 +333,10 @@ function Plan.HaveMats(prof)
                 or (facts and facts[2] * 4)
                 or 0
             if (not quality or quality < 3) and unit <= HAVE_MAX_VALUE then
-                have[id] = true
+                -- how many, not just "some": the solver counts the discount only for as many as there are.
+                -- The re-plan still asks only which materials crossed MIN_HAVE (haveSig), never the count,
+                -- or every craft would plan the route again.
+                have[id] = count
                 sig[#sig + 1] = id
             end
         end
@@ -297,6 +394,7 @@ function Plan.Route(prof, mode)
     local r = Cached(prof, mode)
     if r and (r.from == rank or (rank >= r.from and rank < r.to)) then
         Plan.WantOther(prof, rank, mode)
+        if r.followed then Plan.WantFresh(prof, rank, mode) end
         return r
     end
     if r and rank >= r.to and not r.gapAt and r.to >= SW.Ceiling(prof) then return r end
@@ -327,6 +425,73 @@ function Plan.WantOther(prof, rank, mode)
         if SW.Prof.IsOpen(prof) or (ProfessionsFrame and ProfessionsFrame:IsShown()) then return end
         StartJob(prof, rank, other)
     end)
+end
+
+-- WHEN THE ROUTE YOU FOLLOW HAS GOT DEAR (2026-11-22). A kept route does not follow the auction house, so
+-- after a big move in prices it can cost far more than a new plan would - and the player would never know.
+-- So a new plan is worked out beside it, in the background and never while the profession window is open,
+-- and the page says so when the rest of it would cost a fifth less and at least a gold (Fastest: a fifth
+-- fewer crafts and at least ten). It never switches by itself: that is what Plan again is for.
+local BETTER_SHARE, BETTER_GOLD, BETTER_CRAFTS = 0.2, 10000, 10
+
+function Plan.WantFresh(prof, rank, mode)
+    local f = fresh[prof] and fresh[prof][mode]
+    if f and rank >= f.rank and rank < (f.route.to or 0) then return end
+    if SW.Prof.IsOpen(prof) or (ProfessionsFrame and ProfessionsFrame:IsShown()) then return end
+    if next(jobs) then return end                     -- one route at a time
+    SW.Debounce("wantFresh", 3, function()
+        if SW.Prof.IsOpen(prof) or (ProfessionsFrame and ProfessionsFrame:IsShown()) then return end
+        if next(jobs) then return end
+        StartJob(prof, rank, mode, true)
+    end)
+end
+
+-- What the rest of a route takes from `rank`: crafts, and gold at the shop's prices (never the discount
+-- the planner gives what is in the bags), and whether every material had a price.
+local function RestOf(route, rank)
+    local owned = Plan.OwnedTools()
+    local crafts, cost, known = 0, 0, true
+    for _, s in ipairs(route.steps or {}) do
+        if rank < s.to then
+            local n = rank >= s.from and Plan.CraftsLeft(s, rank) or s.crafts
+            crafts = crafts + n
+            local each, ok = Plan.StepCost(s)
+            cost = cost + n * each
+            if not ok then known = false end
+            for _, t in ipairs(s.prereqs or {}) do
+                if not SW.Solver.PrereqDone(t, owned) then cost = cost + (t.cost or 0) end
+            end
+        end
+    end
+    return crafts, cost, known
+end
+
+--- Whether a new plan has been worked out beside the followed one for where the character is now.
+function Plan.HasFresh(prof, mode)
+    local f = fresh[prof] and fresh[prof][mode or SW.Settings().mode]
+    local rank = math.max(1, SW.Prof.Rank(prof))
+    return f ~= nil and f.route ~= nil and rank >= f.rank and rank < (f.route.to or 0)
+end
+
+--- Would a new plan be much better than the route being followed? "gold" or "crafts" and by how much, or nil.
+function Plan.Better(prof, mode)
+    mode = mode or SW.Settings().mode
+    local r = Cached(prof, mode)
+    if not (r and r.followed) then return nil end
+    local f = fresh[prof] and fresh[prof][mode]
+    local rank = math.max(1, SW.Prof.Rank(prof))
+    if not (f and f.route and rank >= f.rank and rank < (f.route.to or 0)) then return nil end
+    local aCrafts, aCost, aKnown = RestOf(r, rank)
+    local bCrafts, bCost, bKnown = RestOf(f.route, rank)
+    if mode == "cheap" then
+        if not (PricesReal() and aKnown and bKnown) then return nil end
+        local save = aCost - bCost
+        if save >= BETTER_GOLD and save >= aCost * BETTER_SHARE then return "gold", save end
+    else
+        local save = aCrafts - bCrafts
+        if save >= BETTER_CRAFTS and save >= aCrafts * BETTER_SHARE then return "crafts", save end
+    end
+    return nil
 end
 
 -- What switching would cost, in one line: nil while the other route is still being worked out.
@@ -512,9 +677,26 @@ function Plan.RouteNow(prof, mode)
     if r and (r.from == rank or (rank >= r.from and rank < r.to)) then return r end
     local opts = Plan.Options(prof, rank)
     opts.mode = mode
-    r = SW.Solver.Solve(prof, opts)
-    if r then Keep(prof, mode, r) end
+    opts.fixed = FixedFor(prof, mode, rank)
+    local followed
+    r, followed = Plan.SolveFollowing(prof, mode, opts)
+    if r then
+        Keep(prof, mode, r)
+        if followed then r.followed = true else Plan.Freeze(prof, mode, r) end
+    end
     return r
+end
+
+-- The route being followed, worked out again with today's numbers - or, when it can no longer be followed,
+-- a new one, saying why. Returns the route and whether it is the one being followed.
+function Plan.SolveFollowing(prof, mode, opts)
+    if opts.fixed then
+        local r, why = SW.Solver.Solve(prof, opts)
+        if r then return r, true end
+        Plan.Unfreeze(prof, mode, Readable(why), true)
+        opts.fixed = nil
+    end
+    return SW.Solver.Solve(prof, opts), false
 end
 
 --- The two modes naming DIFFERENT recipes for the step the player is standing on. That is the only
@@ -557,7 +739,7 @@ function Plan.Prefer(prof, spell)
     else
         Plan.SetActive(prof, nil)
     end
-    Plan.Invalidate(prof, spell and "you chose a recipe" or "you cleared your choice")
+    Plan.Invalidate(prof, spell and "you chose a recipe" or "you cleared your choice", true)
 end
 
 function Plan.Preferred(prof, spell)
@@ -663,7 +845,7 @@ function Plan.Trainable(prof)
             if not need or need <= 0 then
                 need, estimated = SW.Solver.LearnRank(r, opts)
             end
-            local src = r[8]
+            local src = SW.Solver.Source(r, opts)
             local row = {
                 spell = spell, item = r[2], need = need, estimated = estimated or nil,
                 colour = SW.Solver.Color(r[5], r[6], rank),
@@ -909,7 +1091,8 @@ function Plan.Current(prof)
                 -- what the route wanted here, and whether the player could learn it now
                 if not SW.Prof.Knows(prof, step.spell) then
                     copy.blockedBy = { spell = step.spell, learn = step.learn, source = step.source,
-                                       learnEstimated = step.learnEstimated, crafts = step.crafts }
+                                       learnEstimated = step.learnEstimated, crafts = step.crafts,
+                                       buyPlan = step.buyPlan, planAt = step.planAt }
                 end
                 -- A substitute can only carry them as far as its own grey. Keeping the route's target
                 -- here promised "80 to 115" from a recipe that dies at 100.
@@ -1017,7 +1200,7 @@ function Plan.Shopping(prof)
     local cached = shopCache[prof]
     if cached and cached.route == route and cached.rank == rank then return CountThem(cached.groups) end
     local owned = Plan.OwnedTools()
-    local groups, byTier = {}, {}
+    local groups, byTier, planned = {}, {}, {}
     for _, s in ipairs(route.steps) do
         if rank < s.to then
             local tier
@@ -1042,6 +1225,15 @@ function Plan.Shopping(prof)
                 e.need = e.need + qty
                 -- only what we can actually price counts towards the total; the rest is listed, not guessed
                 if unit then g.cost = g.cost + qty * unit else g.unpriced = (g.unpriced or 0) + 1 end
+            end
+            -- The plan the step needs, in the same tier as the materials for it: the owner did not want to
+            -- buy the materials and only then find, at 255, a plan costing 300g (2026-11-29).
+            if s.buyPlan and s.recipeItem and s.recipeItem > 0 and not planned[s.spell]
+                and not SW.Prof.Knows(prof, s.spell) then
+                planned[s.spell] = true
+                add(s.recipeItem, 1, s.buyPlan, s.planAt == "ah" and "ah" or "vendor")
+                local e = g.mats[s.recipeItem]
+                e.plan, e.spell, e.learn = s.planAt or "vendor", s.spell, s.learn
             end
             for _, t in ipairs(s.prereqs or {}) do
                 if not SW.Solver.PrereqDone(t, owned) then

@@ -120,15 +120,20 @@ end)
 -- silence, so "it still pops up" could not be told apart from "it declined, for a reason".
 -- With the setting on, each refusal now says which one it was in /skw debug.
 local function AutoAccept(popup, accept)
-    return function()
+    return function(existing, replacement)
         if not SW.Settings().autoReplaceEnchant then return end
         if not armedSpell or GetTime() > armedUntil then
             SW.dbg("%s: not ours - this craft was started somewhere else", popup)
             return
         end
-        -- gear you are wearing always asks: its enchant is probably one you want to keep
-        if armedWorn then
-            SW.dbg("%s: the target is equipped, so it asks", popup)
+        -- Gear you are wearing asks: its enchant is probably one you want to keep. Unless the new enchant IS
+        -- that one - levelling on your own cloak replaces "+10 Fire Resistance" with "+10 Fire Resistance"
+        -- every cast, and nothing is lost (the user's screenshot, 2026-11-22). The event names both
+        -- (existing, replacement; ItemDocumentation.lua), as the game's own popup does.
+        local secret = issecretvalue and (issecretvalue(existing) or issecretvalue(replacement))
+        local same = not secret and type(existing) == "string" and existing ~= "" and existing == replacement
+        if armedWorn and not same then
+            SW.dbg("%s: the target is equipped and its enchant would be lost, so it asks", popup)
             return
         end
         -- only while our Craft click is still running: outside a click the game blocks the answer

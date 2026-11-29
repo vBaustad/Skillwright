@@ -179,6 +179,24 @@ function SW.RecipeByItem(id)
     return recipeItems[id]
 end
 
+-- How a recipe's recipe item is got, from the data (SW.Data.sources, built from Wowhead's Forever database
+-- and QuestieDB): who sells it and to which faction, which quest gives it, who drops it. Nil when the
+-- recipe has no recipe item or nothing is known about one. Built on first use, like RecipeByItem.
+local recipeItemOf
+function SW.RecipeOrigin(spell)
+    if not spell then return nil end
+    if not recipeItemOf then
+        recipeItemOf = {}
+        for _, data in pairs(SW.Data.professions) do
+            for _, r in ipairs(data[2]) do
+                if (r[11] or 0) > 0 then recipeItemOf[r[1]] = r[11] end
+            end
+        end
+    end
+    local item = recipeItemOf[spell]
+    return item and SW.Data.sources and SW.Data.sources[item] or nil, item
+end
+
 -- Where we have seen a recipe sold, learned by opening merchants. Account-wide, like the trainers.
 function SW.RecipeSource(spell)
     local db = SW.DB()
@@ -280,6 +298,7 @@ local DEFAULTS = {
         maxPriceAge = 3,         -- days before our own auction scan counts as stale (and is ignored)
         preferVendor = true,     -- favour recipes whose materials all come from a vendor
         useOwned = true,         -- count materials already in the bags or bank as (nearly) free
+        ahPlans = true,          -- plans no vendor sells count when the auction house has them, at its price
         autoReplaceEnchant = false, -- accept "replace enchant?" for enchants Skillwright started
         deepTrainerScan = true,  -- read a trainer's hidden services once per visit (the list blinks once)
         -- Lines on other people's tooltips are someone else's screen. Both off until asked for.
