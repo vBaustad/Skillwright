@@ -1,6 +1,6 @@
 # Skillwright for WoW: Forever
 
-## Unreleased
+## 1.2.1
 
 - **Recipe costs from WoW: Forever's latest hotfixes.** About 190 recipes now need fewer materials, most of them in Tailoring, Leatherworking, Blacksmithing and Enchanting. The card and the Shopping tab ask for the new amounts, also on a route you are already following, and Plan again on the Route tab plans with them.
 - **Recipe changes from earlier updates.** Centaur Hoofwarmers is a new Leatherworking pattern. Skywall Souffle and Pincer Bites take Mild Spices instead of Simple Flour, and SAF-T Tabs and the SAF-T Copper Bomb take Linen Cloth instead of a Linen Cloak.
