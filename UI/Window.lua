@@ -2772,6 +2772,30 @@ local function TabHangingUnder(host, tab, skip)
     end
 end
 
+-- A FULL COLUMN. Forever's profession window is 594 high, and its side tabs start 60 down, 55 high
+-- with 2 between (Camelot Blizzard_ProfessionsFrame.xml; common-sidetab's 60 less 5): nine fit.
+-- Blizzard has room for eight of its own - the overview and seven professions - so a character with
+-- all seven and another addon's tab in the column would have ours hanging past the bottom of the
+-- window. Measured, not counted, so a different tab size or window still gets the right answer, and
+-- a number we cannot read means it stays where it is.
+local function PastTheBottom(host, above)
+    if type(above) ~= "table" then return false end
+    local b, hb = Try(above.GetBottom, above), Try(host.GetBottom, host)
+    local h = Try(hostTab.GetHeight, hostTab)
+    if not (b and hb and h) then return false end
+    return b - 2 - h < hb
+end
+
+-- Then it goes to the top of the column, into the 60 pixels Blizzard leaves above its first tab -
+-- hung from that tab, so it moves with the column when AltStable's drawer carries it out.
+local function RoomAtTheTop(host, first)
+    if type(first) ~= "table" or not Try(first.IsShown, first) then return false end
+    local t, ht = Try(first.GetTop, first), Try(host.GetTop, host)
+    local h = Try(hostTab.GetHeight, hostTab)
+    if not (t and ht and h) then return false end
+    return t + 2 + h <= ht
+end
+
 -- Place it under the last profession tab, and keep it there when that number changes.
 function SW.UpdateHostButton()
     local host = ProfessionsFrame
@@ -2805,7 +2829,10 @@ function SW.UpdateHostButton()
         end
     end
     hostTab:ClearAllPoints()
-    if above then
+    local first = host.ProfessionsOverviewTab
+    if above and PastTheBottom(host, above) and RoomAtTheTop(host, first) then
+        hostTab:SetPoint("BOTTOMLEFT", first, "TOPLEFT", 0, 2)
+    elseif above then
         hostTab:SetPoint("TOPLEFT", above, "BOTTOMLEFT", 0, -2)
     else
         hostTab:SetPoint("TOPLEFT", host, "TOPRIGHT", 0, -60)
