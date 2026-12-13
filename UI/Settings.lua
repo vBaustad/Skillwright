@@ -165,7 +165,8 @@ function Page.Build(f)
     -- The guide window
     heading("Guide window")
     checkbox("Open with the profession window", "autoOpen",
-        "The guide opens (and closes) with your profession window.")
+        "The guide opens and closes with your profession window. If you close it yourself, it stays "
+        .. "closed until you open it again with the Skillwright tab on that window.")
     checkbox("Attach to the profession window", "attach",
         "It sits beside the profession window and moves with it. Drag it away to place it anywhere.",
         function() SW.Anchor() end)

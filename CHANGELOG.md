@@ -1,5 +1,10 @@
 # Skillwright for WoW: Forever
 
+## Unreleased
+
+- **The Skillwright tab no longer hides behind AltStable's.** With AltStable installed, the profession window showed only one of the two tabs. The Skillwright tab now sits below AltStable's.
+- **Open with the profession window explains when it doesn't.** If you close the guide yourself, it stays closed until you open it again with the Skillwright tab. The setting's help text now says so.
+
 ## 1.2.1
 
 - **Recipe costs from WoW: Forever's latest hotfixes.** About 190 recipes now need fewer materials, most of them in Tailoring, Leatherworking, Blacksmithing and Enchanting. The card and the Shopping tab ask for the new amounts, also on a route you are already following, and Plan again on the Route tab plans with them.

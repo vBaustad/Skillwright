@@ -2750,6 +2750,28 @@ local function BuildHostTab()
     hostTab.OnClick = function() Activate() end
 end
 
+-- WE ARE NOT THE ONLY ADDON IN THIS COLUMN. AltStable hangs its tab under the last profession tab
+-- exactly as we do (its Drawers.lua: TOPLEFT on that tab's BOTTOMLEFT, 2 down), and two tabs on one
+-- anchor draw as one. A player on CurseForge saw only theirs, so the way back to the guide was gone.
+-- This finds a tab that is already hanging under `tab` the same way: shown, the window's own child,
+-- its top left on that tab's bottom left. Wrapped like the rest, because reading a frame can raise.
+local function TabHangingUnder(host, tab, skip)
+    local ok, kids = pcall(function() return { host:GetChildren() } end)
+    if not ok then return end
+    for _, f in ipairs(kids) do
+        if f ~= hostTab and not skip[f] and not Try(f.IsForbidden, f) and Try(f.IsShown, f) then
+            local under, onOurs = false, false
+            for i = 1, (Try(f.GetNumPoints, f) or 0) do
+                local point, rel, relPoint = Try(f.GetPoint, f, i)
+                if point == "TOPLEFT" and rel == tab and relPoint == "BOTTOMLEFT" then under = true end
+                -- one that also holds on to our tab: hanging ours from it would be a loop of anchors
+                if rel == hostTab then onOurs = true end
+            end
+            if under and not onOurs then return f end
+        end
+    end
+end
+
 -- Place it under the last profession tab, and keep it there when that number changes.
 function SW.UpdateHostButton()
     local host = ProfessionsFrame
@@ -2766,8 +2788,21 @@ function SW.UpdateHostButton()
 
     -- the last tab the client is actually showing; it hides the unused ones at the end
     local above = host.ProfessionsOverviewTab
+    local skip = {}
+    if above then skip[above] = true end
     for _, tab in ipairs(host.rightProfessionTabs or {}) do
+        skip[tab] = true
         if tab ~= hostTab and tab:IsShown() then above = tab end
+    end
+    -- and then under any other addon's tab hanging there, one more down each time. Never under a
+    -- tab that hangs from ours: we only walk down from Blizzard's, so no loop of anchors can form.
+    if above then
+        for _ = 1, 8 do
+            local other = TabHangingUnder(host, above, skip)
+            if not other then break end
+            skip[other] = true
+            above = other
+        end
     end
     hostTab:ClearAllPoints()
     if above then
@@ -2840,7 +2875,12 @@ local hookedTabs
 local function HookTabRefresh()
     if hookedTabs or not (ProfessionsFrame and ProfessionsFrame.RefreshRightTabs) then return end
     hookedTabs = true
-    hooksecurefunc(ProfessionsFrame, "RefreshRightTabs", function() SW.UpdateHostButton() end)
+    hooksecurefunc(ProfessionsFrame, "RefreshRightTabs", function()
+        SW.UpdateHostButton()
+        -- AltStable re-hangs its tab from this same call, in a hook that may run after ours: look
+        -- again a frame later, when every hook has had its turn
+        C_Timer.After(0, SW.UpdateHostButton)
+    end)
 end
 
 SW.Listen("PROFESSION_OPEN", function(id)
