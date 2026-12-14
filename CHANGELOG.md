@@ -1,6 +1,6 @@
 # Skillwright for WoW: Forever
 
-## Unreleased
+## 1.2.2
 
 - **The Skillwright tab no longer hides behind AltStable's.** With AltStable installed, the profession window showed only one of the two tabs. The Skillwright tab now sits below AltStable's, or at the top of the column when there is no room left below.
 - **Open with the profession window explains when it doesn't.** If you close the guide yourself, it stays closed until you open it again with the Skillwright tab. The setting's help text now says so.
